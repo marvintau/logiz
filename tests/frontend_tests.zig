@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const zhdl = @import("zhdl");
+const sv_parser = @import("sv_parser");
 const Cst = zhdl.cst.Cst;
 
 const gram_src = @embedFile("sv_subset.gram");
@@ -539,4 +540,46 @@ test "excluded (non-synthesizable) constructs are rejected by the grammar itself
         }
         if (res.cst) |c| try std.testing.expect(try c.roundTrip(f.arena.allocator()));
     }
+}
+
+// ───────────────────────── 生成的解析器 ─────────────────────────
+
+test "generated parser: comptime IR equals the runtime-compiled grammar" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const G = sv_parser.grammar;
+    try std.testing.expectEqual(f.g.exprs.len, G.exprs.len);
+    try std.testing.expectEqual(f.g.rules.len, G.rules.len);
+    for (f.g.token_names, G.token_names) |x, y| try std.testing.expectEqualStrings(x, y);
+    for (f.g.node_names, G.node_names) |x, y| try std.testing.expectEqualStrings(x, y);
+    try std.testing.expectEqualSlices(u32, f.g.lex.trans, G.lex.trans);
+}
+
+test "generated parser produces identical results to the interpreter (valid input, errors, recovery)" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const inputs = [_][]const u8{
+        counter_src,
+        features_src,
+        "module m; assign x = a + ; endmodule\n", // 语法错误
+        "module m;\n  initial x = 1;\n  assign y = 2;\nendmodule\n", // bad_module_item 恢复
+        "module m; always_comb begin x = ; y = 1; end endmodule\n", // 语句级恢复
+        "module m (input a; endmodule\n", // 头部错误 → 顶层恢复
+        "module m; assign x = 3.14; endmodule\n", // 词法错误
+    };
+    for (inputs) |src| {
+        const r1 = try zhdl.engine.parse(a, &f.g, src, .{});
+        const r2 = try sv_parser.Parser.parse(a, src, .{});
+        if (try zhdl.frontend.diffResults(a, r1, r2)) |d| {
+            std.debug.print("difference on input {s}: {s}\n", .{ src[0..@min(src.len, 40)], d });
+            return error.TestExpectedEqual;
+        }
+    }
+    // 自检：差分比较确实能发现不同
+    const x = try zhdl.engine.parse(a, &f.g, "module m; endmodule\n", .{});
+    const y = try sv_parser.Parser.parse(a, "module n; endmodule\n", .{});
+    const z = try sv_parser.Parser.parse(a, "module m; wire w; endmodule\n", .{});
+    try std.testing.expect(try zhdl.frontend.diffResults(a, x, y) == null); // 只有标识符文本不同：结构相同
+    try std.testing.expect(try zhdl.frontend.diffResults(a, x, z) != null);
 }

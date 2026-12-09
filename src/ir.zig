@@ -110,13 +110,31 @@ pub const LexTables = struct {
     accept: []const TokenKind,
     /// skip[kind] = 这种 token 是 trivia。
     skip: []const bool,
-    /// 关键字表：在 keyword_base 种类的 token 上查文本。
-    keywords: std.StringHashMapUnmanaged(TokenKind),
+    /// 关键字表：在 keyword_base 种类的 token 上查文本。按 text 排序（二分查找）。
+    /// 用排好序的切片而不是哈希表，是为了让整个 Grammar 都是"纯数据"，
+    /// 可以被 gramc --emit-zig 序列化成 Zig 源码、在 comptime 使用。
+    keywords: []const Keyword,
     keyword_base: ?TokenKind,
 
     pub const dead: u32 = std.math.maxInt(u32);
     pub const no_accept: TokenKind = std.math.maxInt(TokenKind);
+
+    pub fn keywordKind(t: *const LexTables, text: []const u8) ?TokenKind {
+        var lo: usize = 0;
+        var hi: usize = t.keywords.len;
+        while (lo < hi) {
+            const mid = (lo + hi) / 2;
+            switch (std.mem.order(u8, t.keywords[mid].text, text)) {
+                .eq => return t.keywords[mid].kind,
+                .lt => lo = mid + 1,
+                .gt => hi = mid,
+            }
+        }
+        return null;
+    }
 };
+
+pub const Keyword = struct { text: []const u8, kind: TokenKind };
 
 pub const Grammar = struct {
     name: []const u8,

@@ -1,6 +1,7 @@
 //! gramc：检查并汇总一份 .gram 文法（把它编译成 Grammar IR，但不解析任何输入）。
 //!
 //!   gramc <grammar.gram> [--rules]
+//!   gramc <grammar.gram> --emit-zig <out.zig>    把 IR 序列化成 Zig 源码（build.zig 用它生成 comptime 解析器）
 //!
 //! 文法错误（语法错误、未定义规则/token、左递归、空循环……）以 file:line:col 报出。
 
@@ -22,6 +23,7 @@ pub fn main(init: std.process.Init) !void {
     }
     const path = args[1];
     const show_rules = args.len > 2 and std.mem.eql(u8, args[2], "--rules");
+    const emit_path: ?[]const u8 = if (args.len > 3 and std.mem.eql(u8, args[2], "--emit-zig")) args[3] else null;
     const src = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(16 << 20));
 
     var d: zhdl.gramc.Diag = .{};
@@ -33,6 +35,12 @@ pub fn main(init: std.process.Init) !void {
         },
         else => return e,
     };
+    if (emit_path) |ep| {
+        var aw: std.Io.Writer.Allocating = .init(a);
+        try zhdl.emit_zig.emit(&aw.writer, &g, std.fs.path.basename(path));
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = ep, .data = aw.written() });
+        return;
+    }
     const n_states = g.lex.accept.len;
     var n_memo: usize = 0;
     for (g.rules) |r| if (r.memo) {

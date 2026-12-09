@@ -16,6 +16,7 @@ pub const hooks = @import("hooks.zig");
 pub const sv_hooks = @import("sv_hooks.zig");
 pub const preproc = @import("preproc.zig");
 pub const frontend = @import("frontend.zig");
+pub const emit_zig = @import("emit_zig.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());

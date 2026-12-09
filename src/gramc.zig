@@ -748,15 +748,20 @@ pub fn compile(a: std.mem.Allocator, src: []const u8, diag: *Diag) Error!ir.Gram
         try l.tok_map.put(a, d.name, k);
         try specs.append(a, .{ .name = d.name, .kind = k, .re = d.re });
     }
-    var keywords: std.StringHashMapUnmanaged(ir.TokenKind) = .empty;
+    var keywords: std.ArrayList(ir.Keyword) = .empty;
     for (ast.keywords.items) |kw| {
         if (l.lit_map.contains(kw.text)) return l.fail(kw.off, "duplicate keyword '{s}'", .{kw.text});
         const k: ir.TokenKind = @intCast(l.token_names.items.len);
         try l.token_names.append(a, try std.fmt.allocPrint(a, "'{s}'", .{kw.text}));
         try skip_list.append(a, false);
         try l.lit_map.put(a, kw.text, k);
-        try keywords.put(a, kw.text, k);
+        try keywords.append(a, .{ .text = kw.text, .kind = k });
     }
+    std.mem.sort(ir.Keyword, keywords.items, {}, struct {
+        fn lt(_: void, x: ir.Keyword, y: ir.Keyword) bool {
+            return std.mem.order(u8, x.text, y.text) == .lt;
+        }
+    }.lt);
     for (ast.puncts.items) |pu| {
         if (l.lit_map.contains(pu.text)) return l.fail(pu.off, "duplicate punctuation '{s}'", .{pu.text});
         const k: ir.TokenKind = @intCast(l.token_names.items.len);
@@ -844,7 +849,7 @@ pub fn compile(a: std.mem.Allocator, src: []const u8, diag: *Diag) Error!ir.Gram
         .token_names = l.token_names.items,
         .node_names = l.nodes.names.items,
         .field_names = l.fields.names.items,
-        .lex = .{ .trans = dfa.trans, .accept = dfa.accept, .skip = skip_list.items, .keywords = keywords, .keyword_base = keyword_base },
+        .lex = .{ .trans = dfa.trans, .accept = dfa.accept, .skip = skip_list.items, .keywords = keywords.items, .keyword_base = keyword_base },
         .brackets = brackets.items,
         .memo_mode = memo_mode,
         .f_lhs = f_lhs,

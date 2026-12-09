@@ -1,6 +1,7 @@
 //! zhdl-parse：预处理 + 解析一个或多个源文件，打印诊断与 CST，并做无损往返检查。
 //!
 //!   zhdl-parse [选项] <grammar.gram> <input>...
+//!   zhdl-parse --generated [选项] <input>...     用构建时生成的 SV 解析器（不读 .gram）
 //!     -I<dir> / -I <dir>  `include 搜索目录（可多次）
 //!     -D<NAME>[=<VAL>]    预定义宏（可多次）
 //!     -E                  只预处理：把展开后的文本打印到 stdout
@@ -8,6 +9,7 @@
 //!     --no-pp             不跑预处理器（输入里有 ` 指令会变成词法错误）
 //!     --no-dump           不打印 CST
 //!     --sv-type-prescan   启用 SV 的 typedef 预扫描钩子（is_type_name）
+//!     --generated         用 comptime 生成的解析器（grammars/sv_subset.gram 在构建时编进来的）
 //!     --stats             打印 token 数、事件数、memo 命中等统计
 //!
 //! 多个输入文件按顺序处理，共享宏定义（一个编译单元），与常见仿真器行为一致。
@@ -16,6 +18,7 @@
 
 const std = @import("std");
 const zhdl = @import("zhdl");
+const sv_parser = @import("sv_parser");
 
 pub fn main(init: std.process.Init) !void {
     const a = init.arena.allocator();
@@ -35,6 +38,7 @@ pub fn main(init: std.process.Init) !void {
     var only_pp = false;
     var no_pp = false;
     var translate_off = false;
+    var generated = false;
     var paths: std.ArrayList([]const u8) = .empty;
     var incdirs: std.ArrayList([]const u8) = .empty;
     var defines: std.ArrayList([]const u8) = .empty;
@@ -50,6 +54,8 @@ pub fn main(init: std.process.Init) !void {
             stats = true;
         } else if (eql(u8, arg, "-E")) {
             only_pp = true;
+        } else if (eql(u8, arg, "--generated")) {
+            generated = true;
         } else if (eql(u8, arg, "--translate-off")) {
             translate_off = true;
         } else if (eql(u8, arg, "--no-pp")) {
@@ -67,26 +73,33 @@ pub fn main(init: std.process.Init) !void {
             usage(errw);
         } else try paths.append(a, arg);
     }
-    if (paths.items.len < 2) usage(errw);
-    const gram_path = paths.items[0];
-
     const cwd = std.Io.Dir.cwd();
-    const gram_src = cwd.readFileAlloc(io, gram_path, a, .limited(16 << 20)) catch |e| {
-        try errw.print("cannot read {s}: {s}\n", .{ gram_path, @errorName(e) });
-        try errw.flush();
-        std.process.exit(1);
-    };
-
-    // 1. 编译文法
-    var gd: zhdl.gramc.Diag = .{};
-    const g = zhdl.gramc.compile(a, gram_src, &gd) catch |e| switch (e) {
-        error.GrammarError => {
-            try errw.print("{s}:{d}:{d}: grammar error: {s}\n", .{ gram_path, gd.line, gd.col, gd.msg });
+    // 1. 文法：--generated 时用编译进来的；否则运行时编译 .gram（解释器）
+    var g: zhdl.ir.Grammar = undefined;
+    var inputs: []const []const u8 = undefined;
+    if (generated) {
+        if (paths.items.len < 1) usage(errw);
+        g = sv_parser.grammar.*;
+        inputs = paths.items;
+    } else {
+        if (paths.items.len < 2) usage(errw);
+        const gram_path = paths.items[0];
+        inputs = paths.items[1..];
+        const gram_src = cwd.readFileAlloc(io, gram_path, a, .limited(16 << 20)) catch |e| {
+            try errw.print("cannot read {s}: {s}\n", .{ gram_path, @errorName(e) });
             try errw.flush();
             std.process.exit(1);
-        },
-        else => return e,
-    };
+        };
+        var gd: zhdl.gramc.Diag = .{};
+        g = zhdl.gramc.compile(a, gram_src, &gd) catch |e| switch (e) {
+            error.GrammarError => {
+                try errw.print("{s}:{d}:{d}: grammar error: {s}\n", .{ gram_path, gd.line, gd.col, gd.msg });
+                try errw.flush();
+                std.process.exit(1);
+            },
+            else => return e,
+        };
+    }
 
     // 2. 预处理器（所有输入共享）
     const fsl: zhdl.frontend.FsLoader = .{ .io = io };
@@ -94,7 +107,7 @@ pub fn main(init: std.process.Init) !void {
     for (defines.items) |d| try pp.defineFromCli(d);
 
     var failed = false;
-    for (paths.items[1..]) |in_path| {
+    for (inputs) |in_path| {
         const n_pp_diags = pp.diags.items.len;
         var text: zhdl.preproc.Output = undefined;
         if (no_pp) {
@@ -119,7 +132,18 @@ pub fn main(init: std.process.Init) !void {
         }
 
         // 3. 词法 + 解析 + 诊断
-        const u = try zhdl.frontend.parseOutput(a, &g, &pp, text, .{ .sv_type_prescan = prescan });
+        const u = if (generated) blk: {
+            // 生成的解析器：与解释器同样的流程，只是解析函数换成 comptime 生成的
+            const lx = try zhdl.lexer.lex(a, sv_parser.grammar, text.text);
+            var eo: zhdl.engine.Options = .{};
+            if (prescan) {
+                const pre = try a.create(zhdl.sv_hooks.TypeNamePrescan);
+                pre.* = try zhdl.sv_hooks.TypeNamePrescan.init(a, sv_parser.grammar, text.text, lx);
+                eo.hooks = pre.hooksFor();
+            }
+            const res = try sv_parser.Parser.parseTokens(a, text.text, lx, eo);
+            break :blk zhdl.frontend.Unit{ .pp = &pp, .text = text, .result = res };
+        } else try zhdl.frontend.parseOutput(a, &g, &pp, text, .{ .sv_type_prescan = prescan });
         try zhdl.frontend.writeParseDiags(errw, u);
         try errw.flush();
         if (u.result.diagnostics.len > 0) failed = true;
@@ -144,7 +168,7 @@ pub fn main(init: std.process.Init) !void {
 }
 
 fn usage(errw: *std.Io.Writer) noreturn {
-    errw.writeAll("usage: zhdl-parse [-I dir] [-D NAME[=VAL]] [-E] [--translate-off] [--no-pp] [--no-dump] [--sv-type-prescan] [--stats] <grammar.gram> <input>...\n") catch {};
+    errw.writeAll("usage: zhdl-parse [--generated] [-I dir] [-D NAME[=VAL]] [-E] [--translate-off] [--no-pp] [--no-dump] [--sv-type-prescan] [--stats] <grammar.gram> <input>...   (with --generated: no grammar argument)\n") catch {};
     errw.flush() catch {};
     std.process.exit(2);
 }

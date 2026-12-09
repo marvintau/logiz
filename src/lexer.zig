@@ -66,7 +66,7 @@ pub fn lex(a: std.mem.Allocator, g: *const ir.Grammar, src: []const u8) !LexResu
             try trivia.append(a, .{ .kind = kind, .start = @intCast(pos), .end = @intCast(end) });
         } else {
             if (t.keyword_base) |kb| if (kind == kb) {
-                if (t.keywords.get(src[pos..end])) |kw| kind = kw;
+                if (t.keywordKind(src[pos..end])) |kw| kind = kw;
             };
             const tl: u32 = @intCast(trivia.items.len);
             try tokens.append(a, .{

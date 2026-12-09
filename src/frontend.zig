@@ -90,3 +90,31 @@ pub fn printCaret(w: *std.Io.Writer, src: []const u8, off: u32, col: u32) !void 
     for (1..col) |i| try w.writeByte(if (s + i - 1 < src.len and src[s + i - 1] == '\t') '\t' else ' ');
     try w.writeAll("^\n");
 }
+
+// ───────────────────────── 差分比较 ─────────────────────────
+
+/// 比较两个解析结果，返回第一处差异的描述（null = 完全相同）。
+/// 用于解释器 vs 生成的解析器的差分测试：token 流、诊断、CST 节点/子节点/字段、统计都要相同。
+pub fn diffResults(a: std.mem.Allocator, x: engine.ParseResult, y: engine.ParseResult) !?[]const u8 {
+    if (x.lex.tokens.len != y.lex.tokens.len) return "token count differs";
+    for (x.lex.tokens, y.lex.tokens, 0..) |t, u, i| if (!std.meta.eql(t, u))
+        return try std.fmt.allocPrint(a, "token {d} differs", .{i});
+    if (x.diagnostics.len != y.diagnostics.len)
+        return try std.fmt.allocPrint(a, "diagnostic count differs ({d} vs {d})", .{ x.diagnostics.len, y.diagnostics.len });
+    for (x.diagnostics, y.diagnostics, 0..) |d, e, i| if (d.offset != e.offset or !std.mem.eql(u8, d.message, e.message))
+        return try std.fmt.allocPrint(a, "diagnostic {d} differs: '{s}' vs '{s}'", .{ i, d.message, e.message });
+    if ((x.cst == null) != (y.cst == null)) return "one CST is null";
+    if (x.cst) |c| {
+        const d = y.cst.?;
+        if (c.root != d.root) return "root differs";
+        if (c.nodes.len != d.nodes.len) return try std.fmt.allocPrint(a, "node count differs ({d} vs {d})", .{ c.nodes.len, d.nodes.len });
+        for (c.nodes, d.nodes, 0..) |n, m, i| if (!std.meta.eql(n, m))
+            return try std.fmt.allocPrint(a, "node {d} differs ({s} vs {s})", .{ i, c.kindName(@intCast(i)), d.kindName(@intCast(i)) });
+        if (c.children.len != d.children.len) return "child count differs";
+        for (c.children, d.children, 0..) |n, m, i| if (!std.meta.eql(n, m))
+            return try std.fmt.allocPrint(a, "child {d} differs", .{i});
+    }
+    if (x.stats.events != y.stats.events or x.stats.memo_hits != y.stats.memo_hits or x.stats.memo_entries != y.stats.memo_entries)
+        return "parser statistics differ";
+    return null;
+}
