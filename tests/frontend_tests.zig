@@ -427,3 +427,116 @@ test "preprocessor + parser: syntax error inside macro expansion reports the cal
     try std.testing.expect(std.mem.startsWith(u8, txt, "rtl/top.sv:7:14: error: expected expression, found ')'"));
     try std.testing.expect(std.mem.indexOf(u8, txt, "in expansion of macro `BAD (defined at rtl/top.sv:6:11)") != null);
 }
+
+// ───────────────────────── v0.3 文法覆盖 ─────────────────────────
+
+const features_src = @embedFile("features.sv");
+
+test "features.sv: every v0.3 construct parses, round-trips, and produces the expected node kinds" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const res = try f.parse(features_src);
+    try expectNoDiags(res);
+    const c = res.cst.?;
+    try std.testing.expect(try c.roundTrip(f.arena.allocator()));
+    const kinds = [_][]const u8{
+        "PackageDecl",   "InterfaceDecl",      "ModportDecl",     "NonAnsiPortList",     "PortDecl",
+        "InterfacePort", "EnumType",           "StructUnionType", "TypedefDecl",         "TypeParamPort",
+        "FunctionDecl",  "TaskDecl",           "WhileStmt",       "DoWhileStmt",         "ForStmt",
+        "ForeachStmt",   "RepeatStmt",         "IncDecStmt",      "LoopGenerate",        "IfGenerate",
+        "CaseGenerate",  "GenerateRegion",     "GenvarDecl",      "StreamExpr",          "ReplExpr",
+        "ConcatExpr",    "AssignmentPattern",  "CastExpr",        "InsideExpr",          "WildcardConn",
+        "NamedParamArg", "PositionalParamArg", "TypeArg",         "ConcurrentAssertion", "ImmediateAssertion",
+        "PropertyDecl",  "SequenceDecl",       "DefaultClocking", "DefaultDisable",      "ImplicationProp",
+        "DelaySeq",      "RepetitionSeq",      "ElabTask",        "PackageExportDecl",
+    };
+    // 注意：u(a, , b) 里的空连接是一个"空节点"，按 CST 规则会被丢掉；位置信息仍可由逗号 token 还原。
+    for (kinds) |k| {
+        if (c.findKind(c.root, k) == null) {
+            std.debug.print("missing node kind {s}\n", .{k});
+            return error.TestExpectedEqual;
+        }
+    }
+}
+
+/// 解析 `assert property (<body>);`，返回 property 表达式的全括号形式（用于断言运算符优先级）
+fn propShapeRt(f: *Fixture, body: []const u8) ![]const u8 {
+    const src = try std.fmt.allocPrint(f.arena.allocator(), "module m; assert property ({s}); endmodule\n", .{body});
+    const res = try f.parse(src);
+    try expectNoDiags(res);
+    const c = res.cst.?;
+    const spec = c.findKind(c.root, "PropertySpec").?;
+    const prop = c.childByField(spec, "prop").?.index;
+    var out: std.Io.Writer.Allocating = .init(f.arena.allocator());
+    try sexprAny(&c, prop, &out.writer);
+    return out.written();
+}
+
+fn sexprAny(c: *const Cst, n: u32, w: *std.Io.Writer) !void {
+    const kids = c.kids(n);
+    const leafy = std.mem.eql(u8, c.kindName(n), "NameExpr") or std.mem.eql(u8, c.kindName(n), "NumberLit");
+    if (!leafy) try w.writeAll("(");
+    for (kids, 0..) |ch, i| {
+        if (i > 0 and !leafy) try w.writeAll(" ");
+        if (ch.is_token) try w.writeAll(c.tokenText(ch.index)) else try sexprAny(c, ch.index, w);
+    }
+    if (!leafy) try w.writeAll(")");
+}
+
+test "property operators follow IEEE 1800 table 16-3" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    // |-> 最低（右结合），## 比 and/or 紧，[*] 最紧
+    for ([_][2][]const u8{
+        .{ "a |-> b ##1 c or d", "(a |-> ((b (## 1) c) or d))" }, // |-> 最低；## 比 or 紧
+        .{ "a |-> b |=> c", "(a |-> (b |=> c))" }, // 蕴含右结合
+        .{ "a [*2] ##[1:$] b", "((a ([* 2 ])) (## [ 1 : $ ]) b)" }, // 重复最紧
+        .{ "not a and b", "((not a) and b)" }, // not 比 and 紧
+        .{ "a && b |-> c", "((a && b) |-> c)" }, // && 是表达式运算符：整体是 property 的原子
+    }) |cs| try std.testing.expectEqualStrings(cs[1], try propShapeRt(f, cs[0]));
+}
+
+test "a non-synthesizable item is reported and skipped; the rest of the module still parses" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const res = try f.parse(
+        \\module m (input logic a, output logic y);
+        \\  initial begin
+        \\    y = 0;
+        \\  end
+        \\  assign y = a;
+        \\endmodule
+        \\
+    );
+    try std.testing.expectEqual(@as(usize, 1), res.diagnostics.len);
+    try std.testing.expect(std.mem.indexOf(u8, res.diagnostics[0].message, "found 'initial'") != null);
+    const c = res.cst.?;
+    try std.testing.expect(try c.roundTrip(f.arena.allocator()));
+    try std.testing.expect(c.findKind(c.root, "ContinuousAssign") != null); // assign 没被吞掉
+}
+
+test "excluded (non-synthesizable) constructs are rejected by the grammar itself" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const cases = [_]struct { src: []const u8, found: []const u8 }{
+        .{ .src = "module m; always forever x = 1; endmodule\n", .found = "'forever'" },
+        .{ .src = "module m; always_comb begin fork x = 1; join end endmodule\n", .found = "'fork'" },
+        .{ .src = "module m; string s; endmodule\n", .found = "'string'" },
+        .{ .src = "class c; endclass\n", .found = "'class'" },
+        .{ .src = "module m; final x = 1; endmodule\n", .found = "'final'" },
+        .{ .src = "module m; always_comb begin wait (a) x = 1; end endmodule\n", .found = "'wait'" },
+        .{ .src = "module m; real r; endmodule\n", .found = "'real'" },
+    };
+    for (cases) |cs| {
+        const res = try f.parse(cs.src);
+        if (res.diagnostics.len == 0) {
+            std.debug.print("accepted but should be rejected: {s}", .{cs.src});
+            return error.TestExpectedEqual;
+        }
+        if (std.mem.indexOf(u8, res.diagnostics[0].message, cs.found) == null) {
+            std.debug.print("{s} -> {s}\n", .{ cs.src, res.diagnostics[0].message });
+            return error.TestExpectedEqual;
+        }
+        if (res.cst) |c| try std.testing.expect(try c.roundTrip(f.arena.allocator()));
+    }
+}

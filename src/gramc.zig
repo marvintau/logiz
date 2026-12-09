@@ -58,6 +58,7 @@ const RuleDef = struct {
     elide: bool = false,
     label: ?[]const u8 = null,
     recover: []const Named = &.{},
+    recover_consume: []const bool = &.{},
 };
 const MacroDef = struct { name: []const u8, params: []const []const u8, body: PExpr };
 
@@ -386,15 +387,20 @@ const P = struct {
                     try p.need(")");
                 } else if (std.mem.eql(u8, attr, "recover")) {
                     try p.need("(");
+                    // @recover('end'+, ';'+, 'module')：带 + 的同步 token 会被吃进 Error 节点，
+                    // 不带 + 的只是"停在它前面"（留给外层规则）。
                     var toks: std.ArrayList(Named) = .empty;
+                    var consume: std.ArrayList(bool) = .empty;
                     while (true) {
                         p.ws();
                         const off = p.pos;
                         try toks.append(p.a, .{ .text = try p.quoted(), .off = off });
+                        try consume.append(p.a, p.eat("+"));
                         if (!p.eat(",")) break;
                     }
                     try p.need(")");
                     r.recover = toks.items;
+                    r.recover_consume = consume.items;
                 } else return p.fail(p.pos, "unknown attribute '@{s}'", .{attr});
             }
             if (p.eatWord("macro")) {
@@ -802,12 +808,12 @@ pub fn compile(a: std.mem.Allocator, src: []const u8, diag: *Diag) Error!ir.Gram
             const operand = try l.lower(.{ .name = pd.operand }, null);
             try l.pratts.append(a, .{ .operand = operand, .entries = entries.items, .label = rd.label });
             const body = try l.push(.{ .pratt = @intCast(l.pratts.items.len - 1) });
-            r.* = .{ .name = rd.name, .body = body, .node_kind = null, .memo = rd.memo, .elide = rd.elide, .label = rd.label, .recover = recover, .line = lineCol(src, rd.off)[0] };
+            r.* = .{ .name = rd.name, .body = body, .node_kind = null, .memo = rd.memo, .elide = rd.elide, .label = rd.label, .recover = recover, .recover_consume = rd.recover_consume, .line = lineCol(src, rd.off)[0] };
         } else {
             const own_node = !rd.inline_ and !allAltsAnnotated(rd.body);
             const kind: ?ir.NodeKind = if (own_node) try l.nodes.get(a, try camelCase(a, rd.name)) else null;
             const body = try l.lower(rd.body, null);
-            r.* = .{ .name = rd.name, .body = body, .node_kind = kind, .memo = rd.memo, .elide = rd.elide, .label = rd.label, .recover = recover, .line = lineCol(src, rd.off)[0] };
+            r.* = .{ .name = rd.name, .body = body, .node_kind = kind, .memo = rd.memo, .elide = rd.elide, .label = rd.label, .recover = recover, .recover_consume = rd.recover_consume, .line = lineCol(src, rd.off)[0] };
         }
     }
 

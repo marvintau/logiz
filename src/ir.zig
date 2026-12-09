@@ -60,8 +60,10 @@ pub const Rule = struct {
     memo: bool = false,
     elide: bool = false,
     label: ?[]const u8 = null,
-    /// @recover(...)：第一个 token 是"终结符"（会被吃掉），其余只是"停在它前面"。
+    /// @recover(...)：同步 token。recover_consume[i] 为 true（DSL 里写 'x'+）的会被吃进
+    /// Error 节点（如 ';'、'endmodule'），否则只是"停在它前面"（如下一个 'module'）。
     recover: []const TokenKind = &.{},
+    recover_consume: []const bool = &.{},
     /// 源码位置（.gram 里的行号），用于 gramc 报错。
     line: u32 = 0,
 };

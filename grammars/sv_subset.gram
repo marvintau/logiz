@@ -1,15 +1,35 @@
 // ════════════════════════════════════════════════════════════════════════
-//  sv_subset.gram — 可综合 SystemVerilog 子集文法（Grammar DSL v0.2，可被 zhdl-parse 直接运行）
+//  sv_subset.gram — 可综合 SystemVerilog 子集文法（Grammar DSL v0.3，可被 zhdl-parse 直接运行）
 //
-//  覆盖：module 声明（ANSI 端口 + #(...) 参数端口）、net/变量声明（packed 维度）、
-//        连续赋值、always_ff / always_comb（if / case / 阻塞与非阻塞赋值）、
-//        模块实例化、typedef，以及完整的表达式优先级表。
-//  不覆盖（后续切片）：generate、function/task、struct/enum/interface/package、
-//        for 循环、non-ANSI 端口风格、断言（assert/assume/cover）。
+//  输入是 *预处理之后* 的文本（`define/`ifdef/`include 由 src/preproc.zig 处理，文法里没有）。
 //
-//  决策 #3（2026-12-09）：不可综合的语法 *不进文法*。initial/final、#延迟、
-//  fork/join、wait、class、real 字面量、字符串表达式、@named_event 等在这里没有任何
-//  规则，所以会以普通语法错误被拒绝（它们的关键字仍是保留字，不能当标识符用）。
+//  覆盖（v0.3）：
+//    设计单元   module / interface（含 modport）/ package；import / export；头部 import
+//    端口       ANSI 端口、non-ANSI 端口（端口名列表 + 体内 input/output 声明）、interface 端口
+//    参数       #(...) 参数端口、parameter/localparam（含 type 参数）、实例化时的命名/位置参数覆盖
+//    类型       logic/bit/reg、整数原子类型、packed/unpacked struct 与 union、enum、typedef、用户类型
+//    模块条目   net/变量声明、assign、always_ff/always_comb/always_latch/always、实例化（命名/位置/.*）
+//    generate   generate 区域、genvar、for/if/case generate、带标签的 generate 块
+//    子程序     function / task（automatic/static、ANSI 与旧式端口声明、return、void 函数）
+//    语句       begin/end、if（unique/unique0/priority）、case/casez/casex（含 inside）、
+//               for / foreach / repeat / while / do…while、break / continue、阻塞/非阻塞/复合赋值、++/--、
+//               子程序调用（含 $系统函数调用、void'(…)）、语句标签
+//    表达式     IEEE 1800 §11.3.2 全部优先级、拼接/复制、流运算符 {<<{…}} {>>N{…}}、
+//               赋值模式 '{…}（位置/键值/default/复制、带类型前缀）、类型转换 T'(…)、
+//               part-select [+:] [-:]、inside、$clog2/$bits 等系统函数调用
+//    断言       立即断言（assert/assume/cover，含 final/#0 deferred）、
+//               并发断言 assert/assume/cover property、property/sequence 声明、
+//               default clocking、default disable iff、完整的 property/sequence 运算符表
+//
+//  决策 #3（2026-12-09，Marv）：不可综合的语法 *不进文法*。没有规则的东西会作为普通语法错误被拒绝：
+//    initial / final、#延迟、fork/join、wait、event、class、program、real/shortreal/realtime 与
+//    实数字面量、string/chandle 类型、forever 循环、
+//    force/release、assign/deassign（过程连续赋值）、UDP / 门级原语、specify、DPI import、
+//    clocking 块（default clocking 除外）、checker、covergroup、bind、config。
+//  边界上的两个判断（详见 README）：
+//    * $display/$error 这类系统任务 *调用* 在语法上和普通函数调用一样被接受——它是名字，不是语法；
+//      哪些系统任务可综合（$clog2 可以，$display 不行）由语义层按名字裁决。
+//    * 字符串字面量作为常量被接受（Verilog-2001 起就是可综合的打包常量），但 string 类型不收。
 //
 //  约定：
 //    'xxx'   关键字/标点 token（词法层定义）      Ident 等大写名 = 词法 token
@@ -25,7 +45,8 @@ options {
   keyword_set = "1800-2023";     // 保留字集合；对应 `begin_keywords
   memo        = annotated;       // none | annotated | all（调试用）
   // 错误恢复时用来配对的"括号"（成对写：开 关）
-  brackets    = "( ) [ ] { } begin end case endcase casez endcase casex endcase";
+  brackets    = "( ) [ ] { } '{ } '( ) (* *) begin end case endcase casez endcase casex endcase generate endgenerate function endfunction task endtask module endmodule interface endinterface package endpackage";
+  // 注意：property/sequence 不能当括号——`assert property (...)` 里的 property 没有对应的 endproperty
 }
 
 // ──────────────────────────────────────────────────────────────────────
@@ -45,9 +66,10 @@ lexer {
   token BasedLit   = DEC [ \t]* BASE [ \t]* XDIG+              // 8'hFF   4 'b10x1
                    | BASE [ \t]* XDIG+ ;                       // 'hFF
   token UnsizedLit = "'" [01xXzZ] ;                           // '0  '1
-  token StringLit  = "\"" ( "\\" . | [^"\\\n] )* "\"" ;   // 只用于属性值 (* keep = "true" *)
-  token Ident      = [a-zA-Z_] [a-zA-Z0-9_$]* ;
-  token EscIdent   = "\\" [^ \t\r\n]+ ;
+  token StringLit  = "\"" ( "\\" . | [^"\\\n] )* "\"" ;   // 字符串字面量 = 可综合的常量（按字节打包的位向量）
+  // 转义标识符 \foo+bar 也归入 Ident（文本不同于任何关键字，所以永远不会被当成关键字）
+  token Ident      = [a-zA-Z_] [a-zA-Z0-9_$]*
+                   | "\\" [^ \t\r\n]+ ;
   token SysIdent   = "$" [a-zA-Z0-9_$]+ ;
 
   // 关键字：在 Ident 的匹配结果里查表，命中就改成关键字 token。
@@ -91,7 +113,11 @@ lexer {
     "(*" "*)" "'(" "'{" "::" "+:" "-:" ".*"
     "**" "<<<" ">>>" "<<" ">>" "<=" ">=" "===" "!==" "==?" "!=?" "==" "!="
     "&&" "||" "~&" "~|" "~^" "^~" "<->" "->"
-    "(" ")" "[" "]" "{" "}" ";" "," ":" "." "#" "@" "="
+    // 复合赋值与自增自减（只出现在语句层，不是表达式运算符）
+    "+=" "-=" "*=" "/=" "%=" "&=" "|=" "^=" "<<=" ">>=" "<<<=" ">>>=" "++" "--"
+    // 断言/序列运算符
+    "|->" "|=>" "##" "#-#" "#=#" "[*" "[=" "[->" "[+]"
+    "(" ")" "[" "]" "{" "}" ";" "," ":" "." "#" "@" "=" "$"
     "?" "+" "-" "*" "/" "%" "&" "|" "^" "~" "!" "<" ">"
   ]
 }
@@ -115,45 +141,127 @@ macro comma_list(x) <- x ( ',' x )* ;
 // ──────────────────────────────────────────────────────────────────────
 parser {
 
-source_text <- description* EOF ;
+source_text <- ( description / bad_description )* EOF ;
 
-@inline @recover('endmodule')
-description <- module_decl / typedef_decl ;
+// ── 出错时的兜底规则 ──
+// @recover 只在"已经有进展之后失败"时触发；如果一个条目从第一个 token 就对不上
+// （典型：不在子集里的 initial / final / #10），外层循环只会停下，整个文件失去 CST。
+// bad_* 规则把这种"零进展失败"变成硬错误（expect），从而触发恢复：报一条诊断，
+// 跳过这个条目，继续解析后面的内容。CST 里留下一个 Error 节点，原文一个字节都不丢。
+@recover('endmodule'+, 'endinterface'+, 'endpackage'+, 'module', 'interface', 'package')
+bad_description <- !EOF expect(description, "expected a design unit") ;
 
-// ── 4.1 module 声明 ──────────────────────────────────────────────────
+// 不带 + 的 token = "下一个条目大概从这里开始"，恢复时停在它前面。
+@recover(';'+, 'end'+, 'endmodule', 'endinterface', 'endgenerate', 'endcase',
+         'assign', 'always', 'always_ff', 'always_comb', 'always_latch', 'initial', 'final', 'generate',
+         'if', 'for', 'case', 'logic', 'wire', 'reg', 'bit', 'int', 'integer', 'parameter', 'localparam',
+         'typedef', 'genvar', 'function', 'task', 'assert', 'assume', 'cover', 'property', 'sequence',
+         'default', 'import', 'modport', 'input', 'output', 'inout')
+bad_module_item <- !module_item_end expect(module_item, "expected module item") ;
+@inline module_item_end <- 'endmodule' / 'endinterface' / 'endgenerate' / 'end' / 'endcase' / EOF ;
+
+@recover(';'+, 'end', 'endfunction', 'endtask', 'endcase',
+         'begin', 'if', 'case', 'casez', 'casex', 'unique', 'priority', 'for', 'foreach', 'repeat', 'while', 'assert', 'assume', 'cover')
+bad_statement <- !statement_end expect(statement, "expected statement") ;
+@inline statement_end <- 'end' / 'endfunction' / 'endtask' / 'endcase' / 'endmodule' / EOF ;
+
+// 顶层出错时：吃到对应的 end* 为止，或停在下一个设计单元的开头。
+@inline @recover('endmodule'+, 'endinterface'+, 'endpackage'+, 'module', 'interface', 'package')
+description <- attribute_instance* description_body ;
+
+@inline
+description_body <-
+    module_decl
+  / interface_decl
+  / package_decl
+  / package_item ;           // 编译单元作用域（$unit）里的声明
+
+// ── 4.1 设计单元 ─────────────────────────────────────────────────────
 @label("module declaration")
 module_decl <-
-    attribute_instance*
-    'module' ^ name:Ident
+    ( 'module' / 'macromodule' ) ^ lifetime? name:Ident
+    imports:package_import_decl*
     params:param_port_list?
     ports:port_list?
     expect(';', "module header must end with ';'")
-    items:module_item*
+    items:( module_item / bad_module_item )*
     expect('endmodule', "missing 'endmodule'")
     ( ':' end_name:Ident )? ;
 
-attribute_instance <- '(*' ^ comma_list(attr_spec) '*)' ;
-attr_spec          <- name:Ident ( '=' value:attr_value )? ;
-@inline attr_value <- StringLit / expr ;
+interface_decl <-
+    'interface' ^ lifetime? name:Ident
+    imports:package_import_decl*
+    params:param_port_list?
+    ports:port_list?
+    expect(';', "interface header must end with ';'")
+    items:( module_item / bad_module_item )*
+    expect('endinterface', "missing 'endinterface'")
+    ( ':' end_name:Ident )? ;
 
-// ── 4.2 参数端口  #( parameter A = 1, B = 2, localparam ... ) ─────────
+package_decl <-
+    'package' ^ lifetime? name:Ident ';'
+    items:package_member*
+    expect('endpackage', "missing 'endpackage'")
+    ( ':' end_name:Ident )? ;
+
+@recover(';'+, 'endpackage') @label("package item")
+package_member <- attribute_instance* package_item ;
+
+// package 里能出现的东西（也是 $unit 作用域里能出现的东西）
+@inline
+package_item <-
+    package_import_decl
+  / package_export_decl
+  / param_decl_item
+  / typedef_decl
+  / function_decl
+  / task_decl
+  / property_decl
+  / sequence_decl
+  / net_decl
+  / var_decl
+  / ';'  => NullItem ;
+
+@inline lifetime <- 'automatic' / 'static' ;
+
+package_import_decl <- 'import' ^ comma_list(import_item) expect(';', "expected ';' after import") ;
+import_item         <- pkg:Ident '::' ^ ( '*' / name:Ident ) ;
+package_export_decl <- 'export' ^ ( '*' '::' '*' / comma_list(import_item) ) ';' ;
+
+attribute_instance <- '(*' ^ comma_list(attr_spec) '*)' ;
+attr_spec          <- name:Ident ( '=' value:expr )? ;
+
+// ── 4.2 参数  #( parameter A = 1, B = 2, localparam ... ) ───────────
 param_port_list <- '#' '(' ^ comma_list(param_port_decl)? ')' ;
 
 param_port_decl <-
-    'parameter' 'type' ^ type_assign                          => TypeParamPort
-  / ( 'parameter' / 'localparam' ) param_type? param_assign   => ValueParamPort
-  / param_assign                                              => ContinuedParamPort ;  // 沿用上一个 parameter 关键字
+    ( 'parameter' / 'localparam' )? 'type' ^ type_assign                 => TypeParamPort
+  / ( 'parameter' / 'localparam' ) param_type? param_assign               => ValueParamPort
+  / ( data_type &( Ident ( '=' / '[' / ',' / ')' ) ) )? param_assign      => ContinuedParamPort ;  // 沿用上一个 parameter 关键字
 
 // 歧义 ①：`parameter WIDTH = 8` 里 WIDTH 是类型还是名字？
-// 结构化解法：只有「类型后面还跟着 Ident '='」时才把它当类型。
-param_type   <- data_type &( Ident '=' ) / implicit_type ;
-param_assign <- name:Ident unpacked_dim* '=' value:expr ;
+// 结构化解法：只有「类型后面还跟着 Ident」时才把它当类型。
+param_type   <- data_type &Ident / implicit_type ;
+param_assign <- name:Ident unpacked_dim* ( '=' value:param_expr )? ;
 type_assign  <- name:Ident ( '=' value:data_type )? ;
+// 参数值可以是表达式或（$bits 之类场景里的）类型；先试表达式。
+@inline param_expr <- expr ;
 
-// ── 4.3 ANSI 端口列表 ────────────────────────────────────────────────
-port_list <- '(' ^ comma_list(ansi_port)? ')' ;
+param_decl_item <-
+    ( 'parameter' / 'localparam' ) 'type' ^ comma_list(type_assign) ';'          => TypeParamDecl
+  / ( 'parameter' / 'localparam' ) ^ param_type comma_list(param_assign) ';'     => ParamDecl ;
 
-ansi_port <- dir:direction? ptype:port_type? name:Ident unpacked_dim* ( '=' default_value:expr )? ;
+// ── 4.3 端口 ─────────────────────────────────────────────────────────
+// non-ANSI：`module m (a, b, c);` 只列名字，方向/类型在模块体里用 port_decl 声明。
+// ANSI：每个端口自带方向/类型。只有名字的列表两种都说得通，按 LRM 当作 non-ANSI。
+port_list <-
+    '(' comma_list(Ident) ')' &';'                    => NonAnsiPortList
+  / '(' ^ comma_list(ansi_port)? ')'                  => PortList ;
+
+ansi_port <-
+    attribute_instance* iface:Ident '.' ^ modport:Ident name:Ident unpacked_dim*     => InterfacePort
+  / attribute_instance* 'interface' ^ ( '.' modport:Ident )? name:Ident unpacked_dim* => InterfacePort
+  / attribute_instance* dir:direction? ptype:port_type? name:Ident unpacked_dim* ( '=' default_value:expr )? => AnsiPort ;
 
 @inline
 direction <- 'input' / 'output' / 'inout' ;
@@ -167,16 +275,22 @@ port_type <-
 
 type_before_name <- data_type &Ident / implicit_type ;
 
+// 模块体里的 non-ANSI 端口声明：input [3:0] a, b;   output reg q;
+port_decl <- attribute_instance* dir:direction ^ ptype:port_type? comma_list(port_name) expect(';', "expected ';' after port declaration") ;
+port_name <- name:Ident unpacked_dim* ( '=' init:expr )? ;
+
 // ── 4.4 数据类型与维度 ───────────────────────────────────────────────
 data_type <-
     vector_type signing? packed_dim*   => IntegerVectorType
   / atom_type signing?                 => IntegerAtomType
+  / struct_union_type
+  / enum_type
   / scoped_name packed_dim*            => NamedType ;     // 用户类型：只当作"名字"，不查符号表
 
 @inline vector_type <- 'logic' / 'bit' / 'reg' ;
 @inline atom_type   <- 'byte' / 'shortint' / 'int' / 'longint' / 'integer' ;
 @inline signing     <- 'signed' / 'unsigned' ;
-@inline net_type    <- 'wire' / 'tri' / 'supply0' / 'supply1' / 'uwire' ;
+@inline net_type    <- 'wire' / 'tri' / 'wand' / 'wor' / 'triand' / 'trior' / 'tri0' / 'tri1' / 'supply0' / 'supply1' / 'uwire' ;
 
 implicit_type          <- signing? packed_dim* ;               // 可以为空
 implicit_type_nonempty <- signing packed_dim* / packed_dim+ ;
@@ -184,39 +298,131 @@ implicit_type_nonempty <- signing packed_dim* / packed_dim+ ;
 packed_dim   <- '[' ^ hi:expr ':' lo:expr ']' ;
 unpacked_dim <- '[' ^ size_or_hi:expr ( ':' lo:expr )? ']' ;
 
+// struct / union：packed 与 unpacked 都收（tagged union 不收）
+struct_union_type <-
+    kw:( 'struct' / 'union' ) ^ packed:( 'packed' signing? )?
+    '{' members:struct_member+ '}' packed_dim* ;
+struct_member <- attribute_instance* mtype:data_type comma_list(decl_assign) expect(';', "expected ';' after struct member") ;
+
+enum_type   <- 'enum' ^ base:enum_base? '{' comma_list(enum_member) '}' packed_dim* ;
+enum_base   <- vector_type signing? packed_dim* / atom_type signing? / Ident packed_dim* ;
+enum_member <- name:Ident ( '[' expr ( ':' expr )? ']' )? ( '=' value:expr )? ;
+
 @inline scoped_name <- Ident ( '::' Ident )* ;
 
 // ── 4.5 模块条目 ─────────────────────────────────────────────────────
-@recover(';', 'endmodule') @label("module item")
+@recover(';'+, 'endmodule', 'endinterface') @label("module item")
 module_item <- attribute_instance* module_item_body ;
 
-// 注意顺序：实例化必须排在变量声明前面（歧义 ③）。
+// 注意顺序：
+//   * 带标签的断言（`name: assert property ...`）要排在实例化/声明之前；
+//   * 实例化必须排在变量声明前面（歧义 ③）。
 @inline
 module_item_body <-
-    param_decl_item
+    port_decl
+  / param_decl_item
+  / 'genvar' ^ comma_list(Ident) ';'                => GenvarDecl
   / net_decl
   / continuous_assign
   / always_construct
   / typedef_decl
+  / package_import_decl
+  / function_decl
+  / task_decl
+  / generate_region
+  / loop_generate
+  / if_generate
+  / case_generate
+  / property_decl
+  / sequence_decl
+  / default_clocking
+  / default_disable
+  / modport_decl
+  / assertion_item
+  / elab_task
   / module_inst
   / var_decl
   / ';'  => NullItem ;
 
-param_decl_item <- ( 'parameter' / 'localparam' ) param_type comma_list(param_assign) ';' ;
-
 net_decl <- net_type type_before_name comma_list(decl_assign) expect(';', "expected ';' after net declaration") ;
 
 @label("declaration")
-var_decl <- ( 'var' type_before_name / data_type &Ident ) comma_list(decl_assign) ';' ;
+var_decl <- ( 'const' )? lifetime? ( 'var' lifetime? type_before_name / data_type &Ident ) comma_list(decl_assign) ';' ;
 
 decl_assign <- name:Ident unpacked_dim* ( '=' init:expr )? ;
 
-typedef_decl <- 'typedef' ^ data_type name:Ident unpacked_dim* ';' ;
+typedef_decl <-
+    'typedef' ( 'enum' / 'struct' / 'union' )? Ident ';'           => ForwardTypedef
+  / 'typedef' ^ data_type name:Ident unpacked_dim* ';'             => TypedefDecl ;
 
 continuous_assign <- 'assign' ^ comma_list(assign_item) expect(';', "expected ';' after continuous assignment") ;
 assign_item       <- target:lvalue '=' value:expr ;
 
-// ── 4.6 模块实例化 ───────────────────────────────────────────────────
+// 模块级的 elaboration 系统任务：$error("...") / $fatal(1, "...") 等。
+elab_task <- task:SysIdent ( '(' ^ call_args? ')' )? ';' ;
+
+// interface 里的 modport
+modport_decl <- 'modport' ^ comma_list(modport_item) ';' ;
+modport_item <- name:Ident '(' ^ comma_list(modport_port) ')' ;
+modport_port <- dir:direction? name:Ident ;
+
+// ── 4.6 generate ─────────────────────────────────────────────────────
+generate_region <- 'generate' ^ items:( module_item / bad_module_item )* expect('endgenerate', "missing 'endgenerate'") ;
+
+// for (genvar i = 0; i < N; i++) begin : g_x ... end
+loop_generate <-
+    'for' '(' ^ init:genvar_init ';' cond:expr ';' step:genvar_step ')' body:generate_block ;
+genvar_init <- 'genvar'? name:Ident '=' value:expr ;
+genvar_step <-
+    ( '++' / '--' ) name:Ident
+  / name:Ident ( '++' / '--' / ( '=' / assign_op ) value:expr ) ;
+
+if_generate <-
+    'if' '(' ^ cond:expr ')' then_block:generate_block ( 'else' else_block:generate_block )? ;
+
+case_generate <-
+    'case' '(' ^ subject:expr ')' items:case_generate_item+ expect('endcase', "missing 'endcase'") ;
+case_generate_item <-
+    'default' ':'? body:generate_block                      => DefaultGenItem
+  / labels:comma_list(expr) ':' ^ body:generate_block       => CaseGenItem ;
+
+// generate 块：begin [: name] ... end [: name]、`name : begin ... end`，或单个条目
+generate_block <-
+    ( label:Ident ':' )? 'begin' ^ ( ':' name:Ident )? items:( module_item / bad_module_item )* expect('end', "missing 'end'") ( ':' end_name:Ident )?
+  / module_item ;
+
+// ── 4.7 function / task ─────────────────────────────────────────────
+function_decl <-
+    'function' ^ lifetime? ret:function_return? name:Ident
+    ( '(' ports:tf_port_list? ')' )? ';'
+    decls:tf_item_decl*
+    stmts:( statement / bad_statement )*
+    expect('endfunction', "missing 'endfunction'")
+    ( ':' end_name:Ident )? ;
+
+// 返回类型：`function logic [3:0] f`、`function void f`、`function [3:0] f`、`function f`（隐式 1 位）
+function_return <-
+    'void'
+  / data_type &( Ident ( '(' / ';' ) )
+  / implicit_type_nonempty ;
+
+task_decl <-
+    'task' ^ lifetime? name:Ident
+    ( '(' ports:tf_port_list? ')' )? ';'
+    decls:tf_item_decl*
+    stmts:( statement / bad_statement )*
+    expect('endtask', "missing 'endtask'")
+    ( ':' end_name:Ident )? ;
+
+tf_port_list <- comma_list(tf_port) ;
+tf_port <- attribute_instance* dir:direction? 'var'? ptype:tf_port_type? name:Ident unpacked_dim* ( '=' default_value:expr )? ;
+tf_port_type <- data_type &Ident / implicit_type_nonempty &Ident ;
+
+// 子程序体开头的声明：旧式端口声明、局部变量、参数、typedef
+@inline
+tf_item_decl <- port_decl / param_decl_item / typedef_decl / var_decl ;
+
+// ── 4.8 模块实例化 ───────────────────────────────────────────────────
 // 歧义 ③：`foo bar;`（变量声明） vs `foo bar (...);`（实例化）。
 // 解法：实例化规则把 '(' 当作"提交点"——没看到 '(' 就整体失败、回溯到 var_decl。
 module_inst <- mod:Ident params:param_value_assign? comma_list(hier_inst) ';' ;
@@ -239,41 +445,56 @@ param_value <-
 
 port_conns <- comma_list(port_conn) ;
 port_conn  <-
-    '.*'                                                  => WildcardConn
-  / '.' ^ name:Ident ( '(' value:expr? ')' )?             => NamedConn
-  / value:expr                                            => PositionalConn ;
+    attribute_instance* '.*'                                  => WildcardConn
+  / attribute_instance* '.' ^ name:Ident ( '(' value:expr? ')' )?  => NamedConn
+  / attribute_instance* value:expr                            => PositionalConn
+  / &( ',' / ')' )                                            => EmptyConn ;     // u(a, , b)：留空的位置连接
 
-// ── 4.7 always 与语句 ────────────────────────────────────────────────
+// ── 4.9 always 与语句 ────────────────────────────────────────────────
 always_construct <- always_kw ^ body:statement ;
 @inline always_kw <- 'always_ff' / 'always_comb' / 'always_latch' / 'always' ;
 
-@recover(';', 'endmodule') @label("statement")
-statement <- attribute_instance* statement_body ;
+@recover(';'+, 'end', 'endmodule') @label("statement")
+statement <- attribute_instance* ( label:Ident ':' !':' )? statement_body ;
 
 @inline
 statement_body <-
     seq_block
   / if_stmt
   / case_stmt
+  / for_stmt
+  / foreach_stmt
+  / repeat_stmt
+  / while_stmt
+  / do_while_stmt
   / timing_stmt
+  / 'break' ^ ';'                                  => BreakStmt
+  / 'continue' ^ ';'                               => ContinueStmt
+  / 'return' ^ value:expr? ';'                     => ReturnStmt
+  / concurrent_assertion
+  / immediate_assertion
+  / inc_dec_stmt
   / assign_stmt
+  / call_stmt
   / ';'  => NullStmt ;
 
 // begin ... end：块内先声明后语句。`foo bar;` 是声明，`foo = 1;` 是语句，
 // var_decl 要求「类型后紧跟 Ident」，所以两者不会混淆。
 seq_block <-
     'begin' ^ ( ':' name:Ident )?
-    decls:var_decl*
-    stmts:statement*
+    decls:block_decl*
+    stmts:( statement / bad_statement )*
     expect('end', "missing 'end'")
     ( ':' end_name:Ident )? ;
+
+@inline block_decl <- param_decl_item / typedef_decl / var_decl ;
 
 // 悬挂 else：PEG 的 `?` 是贪婪的，else 天然绑定到最近的 if，与 LRM 一致。
 if_stmt <-
     qual:unique_qual? 'if' '(' ^ cond:expr ')' then_stmt:statement
     ( 'else' else_stmt:statement )? ;
 
-@inline unique_qual <- 'unique' / 'priority' ;
+@inline unique_qual <- 'unique0' / 'unique' / 'priority' ;
 
 case_stmt <-
     qual:unique_qual? kw:( 'case' / 'casez' / 'casex' ) '(' ^ subject:expr ')'
@@ -282,8 +503,33 @@ case_stmt <-
     expect('endcase', "missing 'endcase'") ;
 
 case_item <-
-    'default' ':'? body:statement                       => DefaultItem
-  / labels:comma_list(expr) ':' ^ body:statement        => CaseItem ;
+    'default' ':'? body:statement                            => DefaultItem
+  / labels:comma_list(range_or_expr) ':' ^ body:statement    => CaseItem ;
+
+// 循环：for / foreach / repeat / while / do…while 收（综合工具按静态边界展开）；
+// forever 不收（永不终止，只能靠时序控制跳出 = 不可综合）。
+for_stmt <-
+    'for' '(' ^ init:for_init? ';' cond:expr? ';' step:for_step? ')' body:statement ;
+for_init <- comma_list(for_init_item) ;
+for_init_item <-
+    'var'? data_type name:Ident '=' value:expr            => ForVarDecl
+  / target:lvalue '=' value:expr                          => ForAssign ;
+for_step <- comma_list(step_item) ;
+step_item <-
+    ( '++' / '--' ) target:lvalue                         => IncDecExpr
+  / target:lvalue ( '++' / '--' )                         => IncDecExpr
+  / target:lvalue op:( '=' / assign_op ) value:expr       => StepAssign ;
+
+foreach_stmt <-
+    'foreach' '(' ^ array:foreach_array '[' loop_vars:comma_list(Ident?) ']' ')' body:statement ;
+foreach_array <- Ident ( '::' Ident / '.' Ident )* ;
+
+repeat_stmt <- 'repeat' '(' ^ count:expr ')' body:statement ;
+
+// while / do…while：综合工具（Vivado、DC、Yosys 的常量函数求值）都接受边界静态可知的 while，
+// 真实可综合代码也在用（common_cells cc_pkg 的常量函数）。边界是否静态由语义层检查。
+while_stmt    <- 'while' '(' ^ cond:expr ')' body:statement ;
+do_while_stmt <- 'do' ^ body:statement 'while' '(' cond:expr ')' ';' ;
 
 // @(posedge clk or negedge rst_n) stmt     @* stmt     @(*) stmt
 timing_stmt <- event_ctrl body:statement ;
@@ -297,12 +543,24 @@ event_ctrl <-
           / '(' ^ event_list ')' ) ;      // @named_event 不可综合：不收
 
 event_list <- event_term ( ( 'or' / ',' ) event_term )* ;
-event_term <- edge:( 'posedge' / 'negedge' )? value:expr ;
+event_term <- edge:( 'posedge' / 'negedge' / 'edge' )? value:expr ( 'iff' guard:expr )? ;
 
 // 歧义 ⑥：`x <= y;` 是非阻塞赋值，而 `a <= b` 在表达式里是"小于等于"。
 // 语句层先吃一个 lvalue（不是 expr），所以 `<=` 到这里只可能是赋值号。
-assign_stmt <- target:lvalue op:( '<=' / '=' ) ^ value:expr expect(';', "expected ';' after assignment") ;
-// 阻塞/非阻塞由 op 这个 token 区分，CST 里不拆成两种节点，由 AST 降级时判断。
+assign_stmt <- target:lvalue op:( '<=' / '=' / assign_op ) ^ value:expr expect(';', "expected ';' after assignment") ;
+// 阻塞/非阻塞/复合由 op 这个 token 区分，CST 里不拆成多种节点，由 AST 降级时判断。
+
+@inline assign_op <- '+=' / '-=' / '*=' / '/=' / '%=' / '&=' / '|=' / '^=' / '<<=' / '>>=' / '<<<=' / '>>>=' ;
+
+inc_dec_stmt <-
+    ( '++' / '--' ) target:lvalue ';'
+  / target:lvalue ( '++' / '--' ) ';' ;
+
+// 子程序调用语句：foo(a, b);  pkg::f();  $display("...");  obj.m();  void'(f(x));  t;（无参 task）
+call_stmt <-
+    'void' "'(" ^ value:expr ')' ';'                                => VoidCallStmt
+  / callee:call_target ( '(' ^ args:call_args? ')' )? ';'           => CallStmt ;
+call_target <- SysIdent / scoped_name ( '.' Ident / select_suffix )* ;
 
 lvalue <-
     '{' ^ comma_list(lvalue) '}'                         => LvalueConcat
@@ -312,34 +570,136 @@ lvalue <-
 
 select_suffix <- '[' ^ index:expr ( ':' lo:expr / '+:' width:expr / '-:' width:expr )? ']' ;
 
-// ── 4.8 表达式 ───────────────────────────────────────────────────────
-// 原子（Pratt 的 operand）。顺序很重要：cast 必须在数字/名字之前，
-// 否则 `8'(x)` 里的 8 会先被当成数字吃掉。
+// ── 4.10 断言 ────────────────────────────────────────────────────────
+// 模块级：可选标签 + 并发断言
+assertion_item <- ( label:Ident ':' )? concurrent_assertion ;
+
+concurrent_assertion <-
+    kind:( 'assert' / 'assume' / 'cover' ) 'property' ^ '(' spec:property_spec ')' action:action_block ;
+
+// 立即断言（过程语句）：assert (x) else $error(...);   assert final (x);   assert #0 (x);
+immediate_assertion <-
+    kind:( 'assert' / 'assume' / 'cover' ) deferred:( 'final' / '#' IntLit )? '(' ^ cond:expr ')' action:action_block ;
+
+// 动作块：`;`、成功语句、`else` 失败语句，或两者都有
+action_block <-
+    'else' ^ fail:statement
+  / pass:statement ( 'else' fail:statement )? ;
+
+// @(posedge clk) disable iff (rst) prop
+property_spec <-
+    clock:event_ctrl? ( 'disable' 'iff' '(' ^ disable:expr ')' )? prop:prop_expr ;
+
+property_decl <-
+    'property' ^ name:Ident ( '(' ports:comma_list(assertion_port)? ')' )? ';'
+    decls:var_decl*
+    spec:property_spec ';'?
+    expect('endproperty', "missing 'endproperty'") ( ':' end_name:Ident )? ;
+
+sequence_decl <-
+    'sequence' ^ name:Ident ( '(' ports:comma_list(assertion_port)? ')' )? ';'
+    decls:var_decl*
+    clock:event_ctrl? prop:prop_expr ';'?
+    expect('endsequence', "missing 'endsequence'") ( ':' end_name:Ident )? ;
+
+assertion_port <- ptype:( 'untyped' / 'sequence' / 'property' / data_type &Ident )? name:Ident ( '=' default_value:expr )? ;
+
+default_clocking <- 'default' 'clocking' ^ name:Ident? event_ctrl ';' ( 'endclocking' ( ':' end_name:Ident )? )? ;
+default_disable  <- 'default' 'disable' ^ 'iff' cond:expr ';' ;
+
+// property / sequence 的原子。顺序：先试普通表达式（`(a && b) |-> c` 里的括号是表达式括号），
+// 失败再试 property 括号（`(a |-> b)`）。
+@elide @label("property expression")
+prop_primary <-
+    'strong' '(' ^ prop_expr ')'                                     => StrongProp
+  / 'weak' '(' ^ prop_expr ')'                                       => WeakProp
+  / 'first_match' '(' ^ prop_expr ( ',' comma_list(expr) )? ')'      => FirstMatchSeq
+  / 'if' '(' ^ cond:expr ')' then_prop:prop_expr ( 'else' else_prop:prop_expr )? => IfProp
+  / clock:event_ctrl prop:prop_expr                                  => ClockedProp
+  / expr
+  / '(' ^ prop_expr ')'                                              => ParenProp ;
+
+// ##N  ##[a:b]  ##[*]  ##[+]  ##(expr)
+cycle_delay <- '##' ^ ( IntLit / Ident / '(' expr ')' / '[' cycle_range ']' / '[*' ']' / '[+]' ) ;
+@inline cycle_range <- expr ( ':' ( '$' / expr ) )? ;
+
+// [*N] [*a:b] [*] [+] [=N] [->N]
+seq_repetition <-
+    '[*' ^ cycle_range? ']'
+  / '[=' ^ cycle_range ']'
+  / '[->' ^ cycle_range ']'
+  / '[+]' ;
+
+// IEEE 1800 §16.12 表 16-3（自下而上 = 优先级从低到高）
+@memo @label("property expression")
+pratt prop_expr (operand = prop_primary) {
+  level right { prefix 'always' 's_always' 'eventually' 's_eventually'          => UnaryProp }
+  level right { infix '|->' '|=>' '#-#' '#=#'                                    => ImplicationProp }
+  level right { infix 'until' 's_until' 'until_with' 's_until_with' 'implies'    => BinaryProp }
+  level right { infix 'iff'                                                       => BinaryProp }
+  level left  { infix 'or'                                                        => BinaryProp }
+  level left  { infix 'and'                                                       => BinaryProp }
+  level right { prefix 'not' 'nexttime' 's_nexttime'                              => UnaryProp }
+  level left  { infix 'intersect'                                                 => BinaryProp }
+  level left  { infix 'within'                                                    => BinaryProp }
+  level right { infix 'throughout'                                                => BinaryProp }
+  level left  { infix { cycle_delay }                                             => DelaySeq
+                prefix { cycle_delay }                                            => DelaySeq }
+  level       { postfix { seq_repetition }                                        => RepetitionSeq }
+}
+
+// ── 4.11 表达式 ──────────────────────────────────────────────────────
+// 原子（Pratt 的 operand）。顺序很重要：带类型关键字的 cast 必须在名字之前。
 @elide @label("expression")
 primary <-
-    cast_expr
+    keyword_cast
   / number_lit
+  / StringLit                       => StringLit
+  / assignment_pattern
+  / stream_expr
   / repl_expr
   / concat_expr
   / '(' ^ expr ')'                  => ParenExpr
-  / SysIdent                        => SysNameExpr    // $clog2 / $signed …（可综合与否由语义层按名字判断）
+  / '$'                             => UnboundedExpr   // [$] / ##[1:$]
+  / SysIdent                        => SysNameExpr     // $clog2 / $signed …（可综合与否由语义层按名字判断）
   / scoped_name                     => NameExpr ;
 
 number_lit <- IntLit / BasedLit / UnsizedLit ;     // 没有 real 字面量：不可综合
 
-// 歧义 ⑦：`WIDTH'(x)` / `int'(x)`——'(' 前面是类型还是常量？cast_head 保持中性。
-cast_expr <- cast_head "'(" ^ expr ')' ;
-@inline cast_head <- atom_type / vector_type / signing / scoped_name / IntLit ;
+// 以类型关键字开头的 cast：int'(x)  signed'(x)  logic [3:0]'(x)
+// 名字/数字开头的 cast（WIDTH'(x)、pkg::t'(x)、8'(x)、(N+1)'(x)）由 Pratt 的后缀 CastExpr 处理：
+// 歧义 ⑦ 由此消失——'(' 前面是什么都行，语义层再判断它是类型还是宽度。
+keyword_cast <- type:keyword_type "'(" ^ value:expr ')'  => CastExpr ;
+keyword_type <- vector_type packed_dim* / atom_type / signing / 'const' ;
+
+// '{a, b}   '{default: 0}   '{A: 1, B: 2}   '{N{x}}
+assignment_pattern <- "'{" ^ pattern_body? '}' ;
+@inline
+pattern_body <-
+    count:expr '{' ^ comma_list(expr) '}'                              // 复制
+  / comma_list(pattern_keyed)
+  / comma_list(expr) ;
+pattern_keyed <- key:pattern_key ':' value:expr ;
+pattern_key   <- 'default' / atom_type / vector_type / expr ;
+
+// 流运算符：{<<{a, b}}  {>>8{x}}  {<<byte{x}}
+stream_expr <- '{' dir:( '<<' / '>>' ) ^ slice:stream_slice? '{' comma_list(expr) '}' '}' ;
+stream_slice <- atom_type / !'{' expr ;
 
 // `{N{a,b}}` 与 `{a,b}`：先试复制（内层第二个 '{' 出现后才提交），再试拼接。
 // 两次都会解析开头的 expr，所以 expr 打了 @memo，第二次是 O(1) 命中。
 repl_expr   <- '{' expr '{' ^ comma_list(expr) '}' '}' ;
 concat_expr <- '{' ^ comma_list(expr) '}' ;
 
-range_or_expr <- '[' ^ expr ':' expr ']'  => RangeItem
-               / expr                      => ValueItem ;
+range_or_expr <- '[' ^ expr ':' ( '$' / expr ) ']'  => RangeItem
+               / expr                               => ValueItem ;
 
-call_args <- comma_list(expr) ;
+// 调用实参：表达式、类型（$bits(logic [3:0])）、空实参（f(a, , b)）
+call_args <- call_arg ( ',' call_arg )* ;
+call_arg  <- '.' ^ name:Ident '(' value:expr? ')'   => NamedArg
+           / expr                                    => ExprArg
+           / data_type                               => TypeArg
+           / &( ',' / ')' )                          => EmptyArg ;
 
 // Pratt 表。自下而上 = 优先级从低到高；这是 IEEE 1800-2017/2023 §11.3.2 的表。
 @memo @label("expression")
@@ -361,7 +721,9 @@ pratt expr (operand = primary) {
   level       { prefix '+' '-' '!' '~' '&' '~&' '|' '~|' '^' '~^' '^~' => UnaryExpr }
   level       { postfix { select_suffix }                     => SelectExpr
                 postfix { '.' ^ Ident }                       => MemberExpr
-                postfix { '(' ^ call_args? ')' }              => CallExpr }
+                postfix { '(' ^ call_args? ')' }              => CallExpr
+                postfix { "'(" ^ expr ')' }                   => CastExpr
+                postfix { assignment_pattern }                => TypedPatternExpr }
 }
 
 } // parser

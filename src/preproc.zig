@@ -27,6 +27,10 @@ pub const Config = struct {
     string_quote: u8 = '"',
     /// 转义标识符的起始字符（SV：\foo 一直到空白）；null = 语言没有这种东西
     escaped_ident: ?u8 = '\\',
+    /// 把 `// pragma translate_off` … `// pragma translate_on` 之间的文本当作不生效区域
+    /// （也认 synopsys / synthesis 前缀）。这是综合工具的通行约定：被包起来的是仿真专用代码。
+    /// 默认关闭，CLI 用 --translate-off 打开（是否默认打开由 Marv 决定）。
+    honor_translate_off: bool = false,
     max_include_depth: u32 = 64,
     max_expansion_depth: u32 = 256,
 };
@@ -395,6 +399,32 @@ pub const Preprocessor = struct {
         return null;
     }
 
+    // ───────────────────────── translate_off / translate_on ─────────────────────────
+
+    /// 注释文本是否是 `// (pragma|synopsys|synthesis) <what>`（块注释同理）。
+    fn isPragma(comment: []const u8, what: []const u8) bool {
+        var t = comment;
+        if (t.len >= 2) t = t[2..]; // 去掉 // 或 /*
+        if (std.mem.endsWith(u8, t, "*/")) t = t[0 .. t.len - 2];
+        var it = std.mem.tokenizeAny(u8, t, " \t\r\n");
+        const prefix = it.next() orelse return false;
+        if (!(std.mem.eql(u8, prefix, "pragma") or std.mem.eql(u8, prefix, "synopsys") or std.mem.eql(u8, prefix, "synthesis"))) return false;
+        const word = it.next() orelse return false;
+        return std.mem.eql(u8, word, what);
+    }
+
+    /// 从 from 开始找下一个 translate_on 注释，返回它的起始位置（找不到返回 text.len）。
+    fn findPragma(self: *const Preprocessor, text: []const u8, from: usize, what: []const u8) usize {
+        var j = from;
+        while (j < text.len) {
+            if (self.skipOpaque(text, j)) |e| {
+                if (isPragma(text[j..e], what)) return j;
+                j = e;
+            } else j += 1;
+        }
+        return text.len;
+    }
+
     // ───────────────────────── 主循环 ─────────────────────────
 
     fn processBuf(self: *Preprocessor, buf: BufId) Error!void {
@@ -403,6 +433,16 @@ pub const Preprocessor = struct {
         var run: usize = 0; // 尚未输出的普通文本起点
         while (i < text.len) {
             if (self.skipOpaque(text, i)) |e| {
+                if (self.cfg.honor_translate_off and self.emitting() and isPragma(text[i..e], "translate_off")) {
+                    // 注释本身照常输出（它是 trivia），之后直到 translate_on 注释之前都跳过
+                    try self.flushText(buf, @intCast(run), @intCast(e));
+                    const on = self.findPragma(text, e, "translate_on");
+                    try self.span(buf, @intCast(e), @intCast(on), .inactive);
+                    if (on == text.len) try self.diag(.{ .buf = buf, .offset = @intCast(i) }, "translate_off without matching translate_on", .{});
+                    i = on;
+                    run = on;
+                    continue;
+                }
                 i = e;
                 continue;
             }
@@ -1098,6 +1138,17 @@ test "recorded directives and source map back to file/line with expansion chain"
     try std.testing.expect(std.mem.indexOf(u8, w.written(), "`INNER") != null);
     try std.testing.expect(std.mem.indexOf(u8, w.written(), "`OUTER") != null);
     try std.testing.expect(std.mem.endsWith(u8, o.text, "6"));
+}
+
+test "translate_off / translate_on pragmas (opt-in)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const fs: MemFs = .{ .files = &.{} };
+    var pp = Preprocessor.init(arena.allocator(), .{ .honor_translate_off = true }, fs.loader(), &.{});
+    const o = try pp.processText("t.sv", "a\n// pragma translate_off\ninitial $display(1);\n`define GONE 1\n/* synopsys translate_on */\nb");
+    try std.testing.expectEqualStrings("a\n// pragma translate_off/* synopsys translate_on */\nb", o.text);
+    try std.testing.expect(!pp.isDefined("GONE"));
+    try std.testing.expect(pp.checkCoverage());
 }
 
 test "errors: undefined macro, missing args, unterminated ifdef" {

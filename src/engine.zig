@@ -239,19 +239,24 @@ const Parser = struct {
             const k = p.cur().kind;
             if (depth == 0) {
                 if (std.mem.indexOfScalar(ir.TokenKind, r.recover, k)) |i| {
-                    if (i == 0) {
+                    if (r.recover_consume[i]) {
                         try p.events.append(p.a, .{ .tag = .token, .value = p.pos });
                         p.pos += 1;
                         consumed += 1;
+                        break;
                     }
-                    break;
+                    // "停在它前面"的 token 出现在第一个位置时不能停（否则什么都没跳过）
+                    if (consumed > 0) break;
                 }
             }
+            // 同一个 token 可能是多对括号的关闭符（')' 同时关闭 '(' 和 "'("），只算一次
             var is_open = false;
+            var is_close = false;
             for (p.g.brackets) |br| {
                 if (k == br[0]) is_open = true;
-                if (k == br[1]) depth -= 1;
+                if (k == br[1]) is_close = true;
             }
+            if (is_close) depth -= 1;
             if (depth < 0) break; // 不配对的右括号：属于外层结构
             if (is_open) {
                 depth += 1;
@@ -375,8 +380,12 @@ const Parser = struct {
                     }
                     const t = p.cur();
                     const found = try p.tokenDesc(t);
-                    const msg = if (p.expected.items.len > 0)
-                        try std.fmt.allocPrint(p.a, "{s}: expected {s}, found {s}", .{ x.message, try p.expectedList(), found })
+                    const list = if (p.expected.items.len > 0) try p.expectedList() else "";
+                    // "expected module item: expected module item, found …" 这种重复就省掉后半
+                    const redundant = std.mem.eql(u8, list, x.message) or
+                        (std.mem.startsWith(u8, x.message, "expected ") and std.mem.eql(u8, list, x.message["expected ".len..]));
+                    const msg = if (p.expected.items.len > 0 and !redundant)
+                        try std.fmt.allocPrint(p.a, "{s}: expected {s}, found {s}", .{ x.message, list, found })
                     else
                         try std.fmt.allocPrint(p.a, "{s}, found {s}", .{ x.message, found });
                     p.pending = .{ .offset = t.start, .message = msg };

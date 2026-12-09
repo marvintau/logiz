@@ -1,0 +1,116 @@
+# 语料清单：每行一个任务 = 一个编译单元（独立的预处理器实例）。
+#   <design> <config> <expect> <file> [flags...]
+# expect: pass                 = 无诊断、CST 往返一致
+#         fail:<tok>           = 预期失败，且第一条诊断里含有 "found '<tok>'"（被拒绝的不可综合语法）
+# flags:  -I<dir>（相对 tests/corpus）、-D<NAME>[=<VAL>]、--translate-off
+#
+# 两种配置：
+#   synth  = -DSYNTHESIS --translate-off：综合工具看到的样子（断言宏为空、仿真专用代码被 pragma 去掉）
+#   formal = 不加任何宏：lowRISC/pulp 的断言宏展开成真正的 assert/assume/cover property，
+#            用来覆盖并发断言语法；其中 `ASSERT_INIT / `ASSERT_FINAL 会展开成 initial/final 块，
+#            按 Marv 的决策 #3 这些不在文法里，所以对应文件 *预期失败*。
+#
+# ── Ibex（lowRISC，Apache-2.0）──
+ibex synth  pass ibex/rtl/ibex_pkg.sv                -Iibex/vendor/lowrisc_ip/ip/prim/rtl -Iibex -DSYNTHESIS --translate-off
+ibex synth  pass ibex/rtl/ibex_alu.sv                -Iibex/vendor/lowrisc_ip/ip/prim/rtl -Iibex -DSYNTHESIS --translate-off
+ibex synth  pass ibex/rtl/ibex_decoder.sv            -Iibex/vendor/lowrisc_ip/ip/prim/rtl -Iibex -DSYNTHESIS --translate-off
+ibex synth  pass ibex/rtl/ibex_compressed_decoder.sv -Iibex/vendor/lowrisc_ip/ip/prim/rtl -Iibex -DSYNTHESIS --translate-off
+ibex synth  pass ibex/rtl/ibex_controller.sv         -Iibex/vendor/lowrisc_ip/ip/prim/rtl -Iibex -DSYNTHESIS --translate-off
+ibex synth  pass ibex/rtl/ibex_counter.sv            -Iibex/vendor/lowrisc_ip/ip/prim/rtl -Iibex -DSYNTHESIS --translate-off
+ibex synth  pass ibex/rtl/ibex_csr.sv                -Iibex/vendor/lowrisc_ip/ip/prim/rtl -Iibex -DSYNTHESIS --translate-off
+ibex synth  pass ibex/rtl/ibex_register_file_ff.sv   -Iibex/vendor/lowrisc_ip/ip/prim/rtl -Iibex -DSYNTHESIS --translate-off
+ibex synth  pass ibex/rtl/ibex_multdiv_fast.sv       -Iibex/vendor/lowrisc_ip/ip/prim/rtl -Iibex -DSYNTHESIS --translate-off
+ibex synth  pass ibex/rtl/ibex_load_store_unit.sv    -Iibex/vendor/lowrisc_ip/ip/prim/rtl -Iibex -DSYNTHESIS --translate-off
+ibex synth  pass ibex/rtl/ibex_fetch_fifo.sv         -Iibex/vendor/lowrisc_ip/ip/prim/rtl -Iibex -DSYNTHESIS --translate-off
+ibex synth  pass ibex/rtl/ibex_branch_predict.sv     -Iibex/vendor/lowrisc_ip/ip/prim/rtl -Iibex -DSYNTHESIS --translate-off
+ibex synth  pass ibex/rtl/ibex_wb_stage.sv           -Iibex/vendor/lowrisc_ip/ip/prim/rtl -Iibex -DSYNTHESIS --translate-off
+ibex formal pass ibex/rtl/ibex_alu.sv                -Iibex/vendor/lowrisc_ip/ip/prim/rtl -Iibex
+ibex formal pass ibex/rtl/ibex_decoder.sv            -Iibex/vendor/lowrisc_ip/ip/prim/rtl -Iibex
+ibex formal pass ibex/rtl/ibex_compressed_decoder.sv -Iibex/vendor/lowrisc_ip/ip/prim/rtl -Iibex
+ibex formal pass ibex/rtl/ibex_controller.sv         -Iibex/vendor/lowrisc_ip/ip/prim/rtl -Iibex
+ibex formal pass ibex/rtl/ibex_counter.sv            -Iibex/vendor/lowrisc_ip/ip/prim/rtl -Iibex
+ibex formal pass ibex/rtl/ibex_csr.sv                -Iibex/vendor/lowrisc_ip/ip/prim/rtl -Iibex
+ibex formal fail:initial ibex/rtl/ibex_register_file_ff.sv -Iibex/vendor/lowrisc_ip/ip/prim/rtl -Iibex
+ibex formal pass ibex/rtl/ibex_multdiv_fast.sv       -Iibex/vendor/lowrisc_ip/ip/prim/rtl -Iibex
+ibex formal pass ibex/rtl/ibex_load_store_unit.sv    -Iibex/vendor/lowrisc_ip/ip/prim/rtl -Iibex
+ibex formal pass ibex/rtl/ibex_fetch_fifo.sv         -Iibex/vendor/lowrisc_ip/ip/prim/rtl -Iibex
+ibex formal pass ibex/rtl/ibex_branch_predict.sv     -Iibex/vendor/lowrisc_ip/ip/prim/rtl -Iibex
+ibex formal pass ibex/rtl/ibex_wb_stage.sv           -Iibex/vendor/lowrisc_ip/ip/prim/rtl -Iibex
+#
+# ── OpenTitan prim（lowRISC，Apache-2.0）；prim_assert.sv 用 Ibex 里 vendored 的同一份 ──
+opentitan synth  pass opentitan/prim/prim_util_pkg.sv      -Iopentitan/prim -Iibex/vendor/lowrisc_ip/ip/prim/rtl -DSYNTHESIS --translate-off
+opentitan synth  pass opentitan/prim/prim_fifo_sync.sv     -Iopentitan/prim -Iibex/vendor/lowrisc_ip/ip/prim/rtl -DSYNTHESIS --translate-off
+opentitan synth  pass opentitan/prim/prim_count.sv         -Iopentitan/prim -Iibex/vendor/lowrisc_ip/ip/prim/rtl -DSYNTHESIS --translate-off
+opentitan synth  pass opentitan/prim/prim_arbiter_fixed.sv -Iopentitan/prim -Iibex/vendor/lowrisc_ip/ip/prim/rtl -DSYNTHESIS --translate-off
+opentitan synth  pass opentitan/prim/prim_lfsr.sv          -Iopentitan/prim -Iibex/vendor/lowrisc_ip/ip/prim/rtl -DSYNTHESIS --translate-off
+opentitan synth  pass opentitan/prim/prim_sync_reqack.sv   -Iopentitan/prim -Iibex/vendor/lowrisc_ip/ip/prim/rtl -DSYNTHESIS --translate-off
+opentitan synth  pass opentitan/prim/prim_subreg.sv        -Iopentitan/prim -Iibex/vendor/lowrisc_ip/ip/prim/rtl -DSYNTHESIS --translate-off
+opentitan synth  pass opentitan/prim/prim_onehot_check.sv  -Iopentitan/prim -Iibex/vendor/lowrisc_ip/ip/prim/rtl -DSYNTHESIS --translate-off
+opentitan synth  pass opentitan/prim/prim_packer_fifo.sv   -Iopentitan/prim -Iibex/vendor/lowrisc_ip/ip/prim/rtl -DSYNTHESIS --translate-off
+opentitan formal pass opentitan/prim/prim_util_pkg.sv      -Iopentitan/prim -Iibex/vendor/lowrisc_ip/ip/prim/rtl
+opentitan formal fail:initial opentitan/prim/prim_fifo_sync.sv     -Iopentitan/prim -Iibex/vendor/lowrisc_ip/ip/prim/rtl
+opentitan formal fail:initial opentitan/prim/prim_count.sv         -Iopentitan/prim -Iibex/vendor/lowrisc_ip/ip/prim/rtl
+opentitan formal fail:initial opentitan/prim/prim_arbiter_fixed.sv -Iopentitan/prim -Iibex/vendor/lowrisc_ip/ip/prim/rtl
+opentitan formal fail:initial opentitan/prim/prim_lfsr.sv          -Iopentitan/prim -Iibex/vendor/lowrisc_ip/ip/prim/rtl
+opentitan formal pass opentitan/prim/prim_sync_reqack.sv   -Iopentitan/prim -Iibex/vendor/lowrisc_ip/ip/prim/rtl
+opentitan formal pass opentitan/prim/prim_subreg.sv        -Iopentitan/prim -Iibex/vendor/lowrisc_ip/ip/prim/rtl
+opentitan formal fail:initial opentitan/prim/prim_onehot_check.sv  -Iopentitan/prim -Iibex/vendor/lowrisc_ip/ip/prim/rtl
+opentitan formal pass opentitan/prim/prim_packer_fifo.sv   -Iopentitan/prim -Iibex/vendor/lowrisc_ip/ip/prim/rtl
+#
+# ── PicoRV32（YosysHQ，ISC）；Verilog-2005 风格 ──
+#   默认配置：寄存器堆用 `initial` 清零（for 仿真/FPGA 初值）→ 预期失败；
+#   -DPICORV32_REGS=… 时改为实例化外部寄存器堆，即 ASIC 综合流程用的配置 → 通过。
+picorv32 default  fail:initial picorv32/picorv32.v
+picorv32 extregs  pass         picorv32/picorv32.v -DPICORV32_REGS=picorv32_regs
+#
+# ── pulp-platform common_cells（Solderpad-0.51）──
+common_cells synth  pass common_cells/src/cc_pkg.sv                    -Icommon_cells/include -DSYNTHESIS --translate-off
+common_cells synth  pass common_cells/src/cc_lzc.sv                    -Icommon_cells/include -DSYNTHESIS --translate-off
+common_cells synth  pass common_cells/src/cc_fifo.sv                   -Icommon_cells/include -DSYNTHESIS --translate-off
+common_cells synth  pass common_cells/src/cc_rr_arb_tree.sv            -Icommon_cells/include -DSYNTHESIS --translate-off
+common_cells synth  pass common_cells/src/cc_onehot_to_bin.sv          -Icommon_cells/include -DSYNTHESIS --translate-off
+common_cells synth  pass common_cells/src/cc_popcount.sv               -Icommon_cells/include -DSYNTHESIS --translate-off
+common_cells synth  pass common_cells/src/cc_delta_counter.sv          -Icommon_cells/include -DSYNTHESIS --translate-off
+common_cells synth  pass common_cells/src/cc_counter.sv                -Icommon_cells/include -DSYNTHESIS --translate-off
+common_cells synth  pass common_cells/src/cc_spill_register_flushable.sv -Icommon_cells/include -DSYNTHESIS --translate-off
+common_cells synth  pass common_cells/src/cc_stream_register.sv        -Icommon_cells/include -DSYNTHESIS --translate-off
+common_cells synth  pass common_cells/src/cc_lfsr_16bit.sv             -Icommon_cells/include -DSYNTHESIS --translate-off
+common_cells synth  pass common_cells/src/cc_cdc_2phase.sv             -Icommon_cells/include -DSYNTHESIS --translate-off
+common_cells synth  pass common_cells/src/cc_stream_fork.sv            -Icommon_cells/include -DSYNTHESIS --translate-off
+common_cells synth  pass common_cells/src/cc_addr_decode.sv            -Icommon_cells/include -DSYNTHESIS --translate-off
+common_cells synth  pass common_cells/src/cc_stream_intf.sv            -Icommon_cells/include -DSYNTHESIS --translate-off
+common_cells synth  pass common_cells/src/cc_ecc_encode.sv             -Icommon_cells/include -DSYNTHESIS --translate-off
+common_cells synth  pass common_cells/src/cc_plru_tree.sv              -Icommon_cells/include -DSYNTHESIS --translate-off
+common_cells synth  pass common_cells/src/cc_stream_xbar.sv            -Icommon_cells/include -DSYNTHESIS --translate-off
+common_cells synth  pass common_cells/src/cc_mem_to_banks.sv           -Icommon_cells/include -DSYNTHESIS --translate-off
+common_cells formal pass common_cells/src/cc_pkg.sv                    -Icommon_cells/include
+common_cells formal fail:initial common_cells/src/cc_lzc.sv            -Icommon_cells/include
+common_cells formal fail:initial common_cells/src/cc_fifo.sv           -Icommon_cells/include
+common_cells formal fail:initial common_cells/src/cc_rr_arb_tree.sv    -Icommon_cells/include
+common_cells formal fail:final   common_cells/src/cc_onehot_to_bin.sv  -Icommon_cells/include
+common_cells formal pass common_cells/src/cc_popcount.sv               -Icommon_cells/include
+common_cells formal pass common_cells/src/cc_delta_counter.sv          -Icommon_cells/include
+common_cells formal pass common_cells/src/cc_counter.sv                -Icommon_cells/include
+common_cells formal pass common_cells/src/cc_spill_register_flushable.sv -Icommon_cells/include
+common_cells formal pass common_cells/src/cc_stream_register.sv        -Icommon_cells/include
+common_cells formal fail:initial common_cells/src/cc_lfsr_16bit.sv     -Icommon_cells/include
+common_cells formal pass common_cells/src/cc_cdc_2phase.sv             -Icommon_cells/include
+common_cells formal fail:initial common_cells/src/cc_stream_fork.sv    -Icommon_cells/include
+common_cells formal pass common_cells/src/cc_addr_decode.sv            -Icommon_cells/include
+common_cells formal pass common_cells/src/cc_stream_intf.sv            -Icommon_cells/include
+common_cells formal pass common_cells/src/cc_ecc_encode.sv             -Icommon_cells/include
+common_cells formal fail:initial common_cells/src/cc_plru_tree.sv      -Icommon_cells/include
+common_cells formal fail:initial common_cells/src/cc_stream_xbar.sv    -Icommon_cells/include
+common_cells formal pass common_cells/src/cc_mem_to_banks.sv           -Icommon_cells/include
+#
+# ── pulp-platform axi（Solderpad-0.51）；含 interface / modport ──
+axi synth  pass axi/src/axi_pkg.sv          -Iaxi/include -Icommon_cells/include -DSYNTHESIS --translate-off
+axi synth  pass axi/src/axi_intf.sv         -Iaxi/include -Icommon_cells/include -DSYNTHESIS --translate-off
+axi synth  pass axi/src/axi_demux_simple.sv -Iaxi/include -Icommon_cells/include -DSYNTHESIS --translate-off
+axi synth  pass axi/src/axi_id_prepend.sv   -Iaxi/include -Icommon_cells/include -DSYNTHESIS --translate-off
+axi synth  pass axi/src/axi_cut.sv          -Iaxi/include -Icommon_cells/include -DSYNTHESIS --translate-off
+axi formal pass axi/src/axi_pkg.sv          -Iaxi/include -Icommon_cells/include
+axi formal pass axi/src/axi_intf.sv         -Iaxi/include -Icommon_cells/include
+axi formal fail:initial axi/src/axi_demux_simple.sv -Iaxi/include -Icommon_cells/include
+axi formal fail:initial axi/src/axi_id_prepend.sv   -Iaxi/include -Icommon_cells/include
+axi formal fail:initial axi/src/axi_cut.sv          -Iaxi/include -Icommon_cells/include

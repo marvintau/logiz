@@ -4,6 +4,7 @@
 //!     -I<dir> / -I <dir>  `include 搜索目录（可多次）
 //!     -D<NAME>[=<VAL>]    预定义宏（可多次）
 //!     -E                  只预处理：把展开后的文本打印到 stdout
+//!     --translate-off     跳过 // pragma translate_off … translate_on 之间的代码（综合约定）
 //!     --no-pp             不跑预处理器（输入里有 ` 指令会变成词法错误）
 //!     --no-dump           不打印 CST
 //!     --sv-type-prescan   启用 SV 的 typedef 预扫描钩子（is_type_name）
@@ -33,6 +34,7 @@ pub fn main(init: std.process.Init) !void {
     var stats = false;
     var only_pp = false;
     var no_pp = false;
+    var translate_off = false;
     var paths: std.ArrayList([]const u8) = .empty;
     var incdirs: std.ArrayList([]const u8) = .empty;
     var defines: std.ArrayList([]const u8) = .empty;
@@ -48,6 +50,8 @@ pub fn main(init: std.process.Init) !void {
             stats = true;
         } else if (eql(u8, arg, "-E")) {
             only_pp = true;
+        } else if (eql(u8, arg, "--translate-off")) {
+            translate_off = true;
         } else if (eql(u8, arg, "--no-pp")) {
             no_pp = true;
         } else if (std.mem.startsWith(u8, arg, "-I") or std.mem.startsWith(u8, arg, "-D")) {
@@ -86,7 +90,7 @@ pub fn main(init: std.process.Init) !void {
 
     // 2. 预处理器（所有输入共享）
     const fsl: zhdl.frontend.FsLoader = .{ .io = io };
-    var pp = zhdl.preproc.Preprocessor.init(a, .{}, fsl.loader(), incdirs.items);
+    var pp = zhdl.preproc.Preprocessor.init(a, .{ .honor_translate_off = translate_off }, fsl.loader(), incdirs.items);
     for (defines.items) |d| try pp.defineFromCli(d);
 
     var failed = false;
@@ -140,7 +144,7 @@ pub fn main(init: std.process.Init) !void {
 }
 
 fn usage(errw: *std.Io.Writer) noreturn {
-    errw.writeAll("usage: zhdl-parse [-I dir] [-D NAME[=VAL]] [-E] [--no-pp] [--no-dump] [--sv-type-prescan] [--stats] <grammar.gram> <input>...\n") catch {};
+    errw.writeAll("usage: zhdl-parse [-I dir] [-D NAME[=VAL]] [-E] [--translate-off] [--no-pp] [--no-dump] [--sv-type-prescan] [--stats] <grammar.gram> <input>...\n") catch {};
     errw.flush() catch {};
     std.process.exit(2);
 }
