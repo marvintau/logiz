@@ -1,0 +1,62 @@
+//! gramc：检查并汇总一份 .gram 文法（把它编译成 Grammar IR，但不解析任何输入）。
+//!
+//!   gramc <grammar.gram> [--rules]
+//!
+//! 文法错误（语法错误、未定义规则/token、左递归、空循环……）以 file:line:col 报出。
+
+const std = @import("std");
+const zhdl = @import("zhdl");
+
+pub fn main(init: std.process.Init) !void {
+    const a = init.arena.allocator();
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(a);
+    var out_buf: [16 * 1024]u8 = undefined;
+    var out_fw: std.Io.File.Writer = .init(.stdout(), io, &out_buf);
+    const out = &out_fw.interface;
+
+    if (args.len < 2) {
+        try out.writeAll("usage: gramc <grammar.gram> [--rules]\n");
+        try out.flush();
+        std.process.exit(2);
+    }
+    const path = args[1];
+    const show_rules = args.len > 2 and std.mem.eql(u8, args[2], "--rules");
+    const src = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(16 << 20));
+
+    var d: zhdl.gramc.Diag = .{};
+    const g = zhdl.gramc.compile(a, src, &d) catch |e| switch (e) {
+        error.GrammarError => {
+            try out.print("{s}:{d}:{d}: grammar error: {s}\n", .{ path, d.line, d.col, d.msg });
+            try out.flush();
+            std.process.exit(1);
+        },
+        else => return e,
+    };
+    const n_states = g.lex.accept.len;
+    var n_memo: usize = 0;
+    for (g.rules) |r| if (r.memo) {
+        n_memo += 1;
+    };
+    var n_ops: usize = 0;
+    for (g.pratts) |pt| n_ops += pt.entries.len;
+    try out.print(
+        \\grammar {s}: OK
+        \\  rules:        {d} ({d} @memo)
+        \\  token kinds:  {d}  (DFA: {d} states)
+        \\  CST kinds:    {d}
+        \\  fields:       {d}
+        \\  pratt tables: {d} ({d} operator entries)
+        \\  IR exprs:     {d}
+        \\
+    , .{ g.name, g.rules.len, n_memo, g.token_names.len, n_states, g.node_names.len, g.field_names.len, g.pratts.len, n_ops, g.exprs.len });
+    if (show_rules) for (g.rules) |r| {
+        try out.print("  {s:<24} node={s}{s}{s}\n", .{
+            r.name,
+            if (r.node_kind) |k| g.node_names[k] else "-",
+            if (r.memo) " @memo" else "",
+            if (r.recover.len > 0) " @recover" else "",
+        });
+    };
+    try out.flush();
+}

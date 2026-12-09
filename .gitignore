@@ -1,0 +1,6 @@
+# 本地工具链（pip 装的 Zig 0.17.1），可随时重建
+.tools/
+# Zig 构建缓存与产物
+.zig-cache/
+zig-cache/
+zig-out/

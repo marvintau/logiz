@@ -1,0 +1,356 @@
+//! 前端集成测试：用真正的 grammars/sv_subset.gram 解析 SystemVerilog 片段。
+//! 文法和 .sv 都通过 @embedFile 嵌入（见 build.zig 的 addAnonymousImport）。
+
+const std = @import("std");
+const zhdl = @import("zhdl");
+const Cst = zhdl.cst.Cst;
+
+const gram_src = @embedFile("sv_subset.gram");
+const counter_src = @embedFile("counter.sv");
+
+/// 每个测试一个 arena：文法编译 + 解析的所有内存一起释放。
+const Fixture = struct {
+    arena: std.heap.ArenaAllocator,
+    g: zhdl.ir.Grammar,
+
+    fn init() !*Fixture {
+        const f = try std.testing.allocator.create(Fixture);
+        f.arena = .init(std.testing.allocator);
+        var d: zhdl.gramc.Diag = .{};
+        f.g = zhdl.gramc.compile(f.arena.allocator(), gram_src, &d) catch |e| {
+            std.debug.print("grammar error {d}:{d}: {s}\n", .{ d.line, d.col, d.msg });
+            return e;
+        };
+        return f;
+    }
+    fn deinit(f: *Fixture) void {
+        f.arena.deinit();
+        std.testing.allocator.destroy(f);
+    }
+    fn parse(f: *Fixture, src: []const u8) !zhdl.engine.ParseResult {
+        return zhdl.engine.parse(f.arena.allocator(), &f.g, src, .{});
+    }
+    /// 解析一段表达式：包进 `module m; assign x = <expr>; endmodule`，返回 assign 右边的节点。
+    fn expr(f: *Fixture, comptime e: []const u8) !struct { c: Cst, n: u32 } {
+        const res = try f.parse("module m; assign x = " ++ e ++ "; endmodule\n");
+        try expectNoDiags(res);
+        const c = res.cst.?;
+        const item = c.findKind(c.root, "AssignItem").?;
+        return .{ .c = c, .n = c.childByField(item, "value").?.index };
+    }
+};
+
+fn expectNoDiags(res: zhdl.engine.ParseResult) !void {
+    for (res.diagnostics) |d| std.debug.print("unexpected diagnostic @{d}: {s}\n", .{ d.offset, d.message });
+    try std.testing.expectEqual(@as(usize, 0), res.diagnostics.len);
+    try std.testing.expect(res.cst != null);
+}
+
+/// 把表达式子树打印成全括号形式，例如 (a + (b * c))，用来断言树的形状。
+fn sexpr(c: *const Cst, n: u32, w: *std.Io.Writer) !void {
+    const k = c.kindName(n);
+    const kids = c.kids(n);
+    if (std.mem.eql(u8, k, "NameExpr") or std.mem.eql(u8, k, "NumberLit")) {
+        for (kids, 0..) |ch, i| {
+            if (i > 0) try w.writeAll("");
+            if (ch.is_token) try w.writeAll(c.tokenText(ch.index));
+        }
+        return;
+    }
+    try w.writeAll("(");
+    var first = true;
+    for (kids) |ch| {
+        if (!first) try w.writeAll(" ");
+        first = false;
+        if (ch.is_token) try w.writeAll(c.tokenText(ch.index)) else try sexpr(c, ch.index, w);
+    }
+    try w.writeAll(")");
+}
+
+fn expectShape(f: *Fixture, comptime e: []const u8, want: []const u8) !void {
+    const r = try f.expr(e);
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try sexpr(&r.c, r.n, &out.writer);
+    std.testing.expectEqualStrings(want, out.written()) catch |err| {
+        std.debug.print("expression: {s}\n", .{e});
+        return err;
+    };
+}
+
+// ───────────────────────── counter.sv ─────────────────────────
+
+test "counter.sv parses without diagnostics and round-trips byte-for-byte" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const res = try f.parse(counter_src);
+    try expectNoDiags(res);
+    const c = res.cst.?;
+    try std.testing.expect(try c.roundTrip(f.arena.allocator()));
+
+    // 根是 SourceText，里面有一个 ModuleDecl，名字是 counter
+    try std.testing.expectEqualStrings("SourceText", c.kindName(c.root));
+    const m = c.findKind(c.root, "ModuleDecl").?;
+    try std.testing.expectEqualStrings("counter", c.tokenText(c.childByField(m, "name").?.index));
+    // 两个参数端口、8 个 ANSI 端口
+    var n_ports: usize = 0;
+    const pl = c.childByField(m, "ports").?.index;
+    for (c.kids(pl)) |ch| if (!ch.is_token and std.mem.eql(u8, c.kindName(ch.index), "AnsiPort")) {
+        n_ports += 1;
+    };
+    try std.testing.expectEqual(@as(usize, 8), n_ports);
+    // always_ff 里的赋值是非阻塞的：第一个 AssignStmt 在 always_comb 里（'='），
+    // 每个 AssignStmt 的 op 字段都是 '=' 或 '<='，且至少有一个 '<='
+    var n_nb: usize = 0;
+    for (c.nodes, 0..) |nd, i| if (std.mem.eql(u8, c.g.node_names[nd.kind], "AssignStmt")) {
+        const op = c.tokenText(c.childByField(@intCast(i), "op").?.index);
+        try std.testing.expect(std.mem.eql(u8, op, "=") or std.mem.eql(u8, op, "<="));
+        if (std.mem.eql(u8, op, "<=")) n_nb += 1;
+    };
+    try std.testing.expectEqual(@as(usize, 5), n_nb);
+}
+
+test "lossless: comments, odd whitespace and trailing trivia survive" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const src = "  // lead\n\tmodule /* a */ m ;\n\n  assign  x=y ;  // tail\nendmodule   \n\n";
+    const res = try f.parse(src);
+    try expectNoDiags(res);
+    try std.testing.expect(try res.cst.?.roundTrip(f.arena.allocator()));
+}
+
+// ───────────────────────── 优先级与结合性 ─────────────────────────
+
+test "precedence: * binds tighter than +, + tighter than ==, == tighter than &&" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    try expectShape(f, "a + b * c", "(a + (b * c))");
+    try expectShape(f, "a * b + c", "((a * b) + c)");
+    try expectShape(f, "a + b == c && d", "(((a + b) == c) && d)");
+    try expectShape(f, "a < b || c >= d", "((a < b) || (c >= d))");
+    try expectShape(f, "a & b == c", "(a & (b == c))"); // SV：& 比 == 低
+    try expectShape(f, "a | b ^ c & d", "(a | (b ^ (c & d)))");
+    try expectShape(f, "a << 1 + b", "(a << (1 + b))");
+}
+
+test "associativity: binary ops are left, ?: is right, ** is LEFT in SV" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    try expectShape(f, "a - b - c", "((a - b) - c)");
+    try expectShape(f, "a ? b : c ? d : e", "(a ? b : (c ? d : e))");
+    try expectShape(f, "a ** b ** c", "((a ** b) ** c)");
+    try expectShape(f, "a ? b + 1 : c", "(a ? (b + 1) : c)");
+}
+
+test "unary: reductions and minus bind tighter than **, selects tighter than unary" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    try expectShape(f, "-a ** b", "((- a) ** b)");
+    try expectShape(f, "&a && b", "((& a) && b)");
+    try expectShape(f, "^a ^ b", "((^ a) ^ b)"); // 一元归约 vs 二元异或，靠位置区分
+    try expectShape(f, "~|a[3:0]", "(~| (a ([ 3 : 0 ])))");
+    try expectShape(f, "!a == b", "((! a) == b)");
+}
+
+test "CST fields: BinaryExpr has lhs/op/rhs, ConditionalExpr has mid" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const r = try f.expr("s ? x + 1 : y");
+    const c = r.c;
+    try std.testing.expectEqualStrings("ConditionalExpr", c.kindName(r.n));
+    try std.testing.expectEqualStrings("BinaryExpr", c.kindName(c.childByField(r.n, "mid").?.index));
+    const add = c.childByField(r.n, "mid").?.index;
+    try std.testing.expectEqualStrings("+", c.tokenText(c.childByField(add, "op").?.index));
+    try std.testing.expectEqualStrings("NameExpr", c.kindName(c.childByField(add, "lhs").?.index));
+}
+
+// ───────────────────────── 歧义 ─────────────────────────
+
+test "ambiguity: `foo bar;` is a declaration, `foo bar (...);` an instance" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const res = try f.parse(
+        \\module top;
+        \\  foo_t bar;
+        \\  foo u1 (.clk(clk), .q());
+        \\  foo #(8, .W(4)) u2 (a, b);
+        \\endmodule
+    );
+    try expectNoDiags(res);
+    const c = res.cst.?;
+    try std.testing.expect(c.findKind(c.root, "VarDecl") != null);
+    try std.testing.expect(c.findKind(c.root, "ModuleInst") != null);
+    try std.testing.expect(c.findKind(c.root, "NamedConn") != null);
+}
+
+test "ambiguity: `parameter WIDTH = 8` and `input a, b` treat the identifier as a name" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const res = try f.parse("module m #(parameter WIDTH = 8) (input a, b, input logic [WIDTH-1:0] d); endmodule");
+    try expectNoDiags(res);
+    const c = res.cst.?;
+    const pp = c.findKind(c.root, "ParamAssign").?;
+    try std.testing.expectEqualStrings("WIDTH", c.tokenText(c.childByField(pp, "name").?.index));
+    try std.testing.expect(c.findKind(c.root, "NamedType") == null); // 没有误判成类型
+}
+
+test "ambiguity: `#(b)` is a neutral ExprArg by default, TypeArg with the typedef prescan hook" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const src =
+        \\typedef logic [3:0] nib_t;
+        \\module m; fifo #(nib_t) u (); endmodule
+    ;
+    // 默认（钩子恒 false）：中性解析
+    const r1 = try f.parse(src);
+    try expectNoDiags(r1);
+    try std.testing.expect(r1.cst.?.findKind(r1.cst.?.root, "ExprArg") != null);
+    try std.testing.expect(r1.cst.?.findKind(r1.cst.?.root, "TypeArg") == null);
+    // 启用预扫描钩子：nib_t 被认作类型
+    const a = f.arena.allocator();
+    const lx = try zhdl.lexer.lex(a, &f.g, src);
+    var pre = try zhdl.sv_hooks.TypeNamePrescan.init(a, &f.g, src, lx);
+    const r2 = try zhdl.engine.parseTokens(a, &f.g, src, lx, .{ .hooks = pre.hooksFor() });
+    try expectNoDiags(r2);
+    try std.testing.expect(r2.cst.?.findKind(r2.cst.?.root, "TypeArg") != null);
+}
+
+test "@(*) is accepted although the lexer cuts '(*'" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const res = try f.parse("module m; always @(*) y = a; always @* z = b; endmodule");
+    try expectNoDiags(res);
+}
+
+// ───────────────────────── 错误报告 ─────────────────────────
+
+fn diagAt(res: zhdl.engine.ParseResult, src: []const u8, idx: usize) struct { line: u32, col: u32, msg: []const u8 } {
+    const d = res.diagnostics[idx];
+    const lc = zhdl.lexer.lineCol(src, d.offset);
+    return .{ .line = lc.line, .col = lc.col, .msg = d.message };
+}
+
+test "syntax error: missing operand is reported at the ';' with 'expected expression'" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const src =
+        \\module m;
+        \\  assign y = a + ;
+        \\  assign z = b;
+        \\endmodule
+    ;
+    const res = try f.parse(src);
+    try std.testing.expectEqual(@as(usize, 1), res.diagnostics.len);
+    const d = diagAt(res, src, 0);
+    try std.testing.expectEqual(@as(u32, 2), d.line);
+    try std.testing.expectEqual(@as(u32, 18), d.col);
+    try std.testing.expectEqualStrings("expected expression, found ';'", d.msg);
+    // 恢复后继续解析：第二条 assign 还在，CST 里有一个 Error 节点，且仍然无损
+    const c = res.cst.?;
+    try std.testing.expect(c.findKind(c.root, "Error") != null);
+    try std.testing.expect(c.findKind(c.root, "ContinuousAssign") != null);
+    try std.testing.expect(try c.roundTrip(f.arena.allocator()));
+}
+
+test "syntax error inside always block recovers at statement level" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const src =
+        \\module m;
+        \\  always_ff @(posedge clk) begin
+        \\    q <= ;
+        \\    r <= d;
+        \\  end
+        \\  assign y = q;
+        \\endmodule
+    ;
+    const res = try f.parse(src);
+    try std.testing.expectEqual(@as(usize, 1), res.diagnostics.len);
+    const d = diagAt(res, src, 0);
+    try std.testing.expectEqual(@as(u32, 3), d.line);
+    try std.testing.expectEqual(@as(u32, 10), d.col);
+    const c = res.cst.?;
+    try std.testing.expect(c.findKind(c.root, "ContinuousAssign") != null); // 后面的条目没被吞掉
+}
+
+// ───────────────────────── 不可综合的语法被拒绝 ─────────────────────────
+
+test "non-synthesizable: `initial` block is rejected by the grammar" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const src =
+        \\module tb;
+        \\  logic clk;
+        \\  initial clk = 0;
+        \\endmodule
+    ;
+    const res = try f.parse(src);
+    try std.testing.expect(res.diagnostics.len >= 1);
+    const d = diagAt(res, src, 0);
+    try std.testing.expectEqual(@as(u32, 3), d.line);
+    try std.testing.expectEqual(@as(u32, 3), d.col);
+    try std.testing.expect(std.mem.indexOf(u8, d.msg, "found 'initial'") != null);
+}
+
+test "non-synthesizable: `#10` delay is rejected by the grammar" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const src =
+        \\module m;
+        \\  always_ff @(posedge clk) begin
+        \\    #10 q <= d;
+        \\  end
+        \\endmodule
+    ;
+    const res = try f.parse(src);
+    try std.testing.expect(res.diagnostics.len >= 1);
+    const d = diagAt(res, src, 0);
+    try std.testing.expectEqual(@as(u32, 3), d.line);
+    try std.testing.expectEqual(@as(u32, 5), d.col);
+    try std.testing.expect(std.mem.indexOf(u8, d.msg, "found '#'") != null);
+}
+
+test "non-synthesizable: real literals are not tokens of this language" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const res = try f.parse("module m; assign x = 1.5; endmodule");
+    try std.testing.expect(res.diagnostics.len >= 1);
+}
+
+// ───────────────────────── 引擎本身（与 SV 无关） ─────────────────────────
+
+test "memoization: @memo expr is hit when {a,b} backtracks from replication" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const res = try f.parse("module m; assign x = {a + b, c}; endmodule");
+    try expectNoDiags(res);
+    try std.testing.expect(res.stats.memo_hits > 0);
+}
+
+test "toy grammar: the engine is language-agnostic" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d: zhdl.gramc.Diag = .{};
+    const g = try zhdl.gramc.compile(a,
+        \\grammar calc;
+        \\lexer { skip WS = [ \t\n]+ ; token Num = [0-9]+ ; punct [ "+" "-" "*" "^" "(" ")" ";" ] }
+        \\parser {
+        \\  prog <- stmt* EOF ;
+        \\  stmt <- e:expr expect(';', "missing ';'") ;
+        \\  atom <- Num => Lit / '(' ^ expr ')' => Paren ;
+        \\  pratt expr (operand = atom) {
+        \\    level left  { infix '+' '-' => Bin }
+        \\    level left  { infix '*'     => Bin }
+        \\    level right { infix '^'     => Bin }
+        \\    level       { prefix '-'    => Neg }
+        \\  }
+        \\}
+    , &d);
+    const res = try zhdl.engine.parse(a, &g, "1 - 2 - 3; 2 ^ 3 ^ 4; -1 * 2;", .{});
+    try expectNoDiags(res);
+    try std.testing.expect(try res.cst.?.roundTrip(a));
+    const bad = try zhdl.engine.parse(a, &g, "1 + 2 3;", .{});
+    try std.testing.expectEqual(@as(usize, 1), bad.diagnostics.len);
+    try std.testing.expect(std.mem.indexOf(u8, bad.diagnostics[0].message, "missing ';'") != null);
+}
