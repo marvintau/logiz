@@ -100,9 +100,9 @@ pub const Cst = struct {
         while (i <= node.last_token) : (i += 1) {
             const t = self.tokens[i];
             for (self.trivia[t.trivia_start..][0..t.trivia_len]) |tv| {
-                try w.writeAll(sources[@intFromEnum(t.file)][tv.start..tv.end]);
+                try w.writeAll(sources[@backingInt(t.file)][tv.start..tv.end]);
             }
-            try w.writeAll(sources[@intFromEnum(t.file)][t.start..t.end]);
+            try w.writeAll(sources[@backingInt(t.file)][t.start..t.end]);
         }
     }
 };
@@ -118,8 +118,8 @@ comptime {
 test "lossless round trip: trivia + tokens reproduce the source" {
     const src = "wire  a; // c\nwire b;";
     const sources = [_][]const u8{src};
-    const f: FileId = @enumFromInt(0);
-    const k1: ir.TokenKind = @enumFromInt(1);
+    const f: FileId = @fromBackingInt(@intCast(0));
+    const k1: ir.TokenKind = @fromBackingInt(@intCast(1));
     const tv = [_]Trivia{
         .{ .kind = .whitespace, .start = 4, .end = 6 }, // a 之前的 "  "
         .{ .kind = .whitespace, .start = 8, .end = 9 }, // 第二个 wire 之前：" "
@@ -135,7 +135,7 @@ test "lossless round trip: trivia + tokens reproduce the source" {
         .{ .kind = k1, .file = f, .start = 19, .end = 20, .trivia_start = 4, .trivia_len = 1 },
         .{ .kind = k1, .file = f, .start = 20, .end = 21, .trivia_start = 5, .trivia_len = 0 },
     };
-    const nodes = [_]Node{.{ .kind = @enumFromInt(1), .first_child = 0, .child_count = 0, .first_token = 0, .last_token = 5 }};
+    const nodes = [_]Node{.{ .kind = @fromBackingInt(@intCast(1)), .first_child = 0, .child_count = 0, .first_token = 0, .last_token = 5 }};
     const tree: Cst = .{
         .tokens = &toks,
         .trivia = &tv,

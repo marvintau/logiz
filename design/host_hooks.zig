@@ -25,7 +25,7 @@ pub const TokenView = struct {
         return if (i < self.tokens.len) self.tokens[i] else null;
     }
     pub fn text(self: TokenView, t: cst.Token) []const u8 {
-        return self.sources[@intFromEnum(t.file)][t.start..t.end];
+        return self.sources[@backingInt(t.file)][t.start..t.end];
     }
 };
 

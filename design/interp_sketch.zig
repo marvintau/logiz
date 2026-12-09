@@ -99,10 +99,10 @@ pub const Interp = struct {
 };
 
 test "S <- 'a' ('b' / 'c')*  'd'" {
-    const A: ir.TokenKind = @enumFromInt(1);
-    const B: ir.TokenKind = @enumFromInt(2);
-    const C: ir.TokenKind = @enumFromInt(3);
-    const D: ir.TokenKind = @enumFromInt(4);
+    const A: ir.TokenKind = @fromBackingInt(@intCast(1));
+    const B: ir.TokenKind = @fromBackingInt(@intCast(2));
+    const C: ir.TokenKind = @fromBackingInt(@intCast(3));
+    const D: ir.TokenKind = @fromBackingInt(@intCast(4));
     // 表达式下标：0:'a' 1:'b' 2:'c' 3:'d' 4:choice(1,2) 5:star(4) 6:seq(0,5,3)
     const exprs = [_]ir.Expr{
         .{ .token = A },
@@ -110,22 +110,22 @@ test "S <- 'a' ('b' / 'c')*  'd'" {
         .{ .token = C },
         .{ .token = D },
         .{ .choice = .{ .start = 0, .len = 2 } },
-        .{ .star = @enumFromInt(4) },
+        .{ .star = @fromBackingInt(@intCast(4)) },
         .{ .seq = .{ .start = 2, .len = 3 } },
     };
     const lists = [_]ir.ExprId{
-        @enumFromInt(1), @enumFromInt(2), // choice 的两支
-        @enumFromInt(0), @enumFromInt(5), @enumFromInt(3), // seq 的三项
+        @fromBackingInt(@intCast(1)), @fromBackingInt(@intCast(2)), // choice 的两支
+        @fromBackingInt(@intCast(0)), @fromBackingInt(@intCast(5)), @fromBackingInt(@intCast(3)), // seq 的三项
     };
     const rules = [_]ir.Rule{.{
         .name = .none,
-        .body = @enumFromInt(6),
+        .body = @fromBackingInt(@intCast(6)),
         .node_kind = null,
         .flags = .{},
     }};
     const g: ir.Grammar = .{
         .name = .none,
-        .start = @enumFromInt(0),
+        .start = @fromBackingInt(@intCast(0)),
         .exprs = &exprs,
         .expr_lists = &lists,
         .rules = &rules,
@@ -135,7 +135,7 @@ test "S <- 'a' ('b' / 'c')*  'd'" {
         .pratt_tables = &.{},
         .pratt_levels = &.{},
         .pratt_entries = &.{},
-        .lexer = .{ .rules = &.{}, .keyword_base = @enumFromInt(0), .keywords = &.{}, .puncts = &.{} },
+        .lexer = .{ .rules = &.{}, .keyword_base = @fromBackingInt(@intCast(0)), .keywords = &.{}, .puncts = &.{} },
         .strings = "",
         .token_names = &.{},
         .node_names = &.{},

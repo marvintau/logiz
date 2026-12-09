@@ -208,17 +208,17 @@ pub const Grammar = struct {
     field_names: []const StrId, // 下标 = FieldId
 
     pub fn expr(g: *const Grammar, id: ExprId) Expr {
-        return g.exprs[@intFromEnum(id)];
+        return g.exprs[@backingInt(id)];
     }
     pub fn list(g: *const Grammar, r: Range) []const ExprId {
         return g.expr_lists[r.start..][0..r.len];
     }
     pub fn rule(g: *const Grammar, id: RuleId) Rule {
-        return g.rules[@intFromEnum(id)];
+        return g.rules[@backingInt(id)];
     }
     pub fn str(g: *const Grammar, id: StrId) []const u8 {
         if (id == .none) return "";
-        const start = @intFromEnum(id);
+        const start = @backingInt(id);
         const end = std.mem.indexOfScalarPos(u8, g.strings, start, 0) orelse g.strings.len;
         return g.strings[start..end];
     }
