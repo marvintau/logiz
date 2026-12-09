@@ -354,3 +354,76 @@ test "toy grammar: the engine is language-agnostic" {
     try std.testing.expectEqual(@as(usize, 1), bad.diagnostics.len);
     try std.testing.expect(std.mem.indexOf(u8, bad.diagnostics[0].message, "missing ';'") != null);
 }
+
+// ───────────────────────── 预处理器 + 解析器 ─────────────────────────
+
+const MemFs = struct {
+    files: []const [2][]const u8,
+    fn read(ctx: ?*anyopaque, a: std.mem.Allocator, path: []const u8) ?[]const u8 {
+        _ = a;
+        const self: *const MemFs = @ptrCast(@alignCast(ctx.?));
+        for (self.files) |file| if (std.mem.eql(u8, file[0], path)) return file[1];
+        return null;
+    }
+    fn loader(self: *const MemFs) zhdl.preproc.Loader {
+        return .{ .ctx = @constCast(self), .read = read };
+    }
+};
+
+const pp_defs = "`ifndef DEFS\n`define DEFS\n`define WIDTH 8\n`define REG(name, w=`WIDTH) logic [w-1:0] name``_q\n`endif\n";
+const pp_top =
+    \\`timescale 1ns/1ps
+    \\`include "defs.svh"
+    \\module top (input logic clk, output logic [`WIDTH-1:0] y);
+    \\  `REG(cnt);
+    \\`ifdef USE_BAD
+    \\  `define BAD(x) (x +)
+    \\  assign y = `BAD(cnt_q);
+    \\`else
+    \\  assign y = cnt_q;
+    \\`endif
+    \\  always_ff @(posedge clk) cnt_q <= cnt_q + 1;
+    \\endmodule
+    \\
+;
+
+test "preprocessor + parser: include, macros, token origins, lossless" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const fs: MemFs = .{ .files = &.{ .{ "rtl/defs.svh", pp_defs }, .{ "rtl/top.sv", pp_top } } };
+    var pp = zhdl.preproc.Preprocessor.init(a, .{}, fs.loader(), &.{});
+    const u = (try zhdl.frontend.parseFile(a, &f.g, &pp, "rtl/top.sv", .{})).?;
+    try std.testing.expectEqual(@as(usize, 0), pp.diags.items.len);
+    try expectNoDiags(u.result);
+    try std.testing.expect(try u.roundTrip(a));
+    // `cnt_q` 的声明 token 来自 `REG 展开，并指回 top.sv 第 4 行
+    const origins = try u.tokenOrigins(a);
+    var found = false;
+    for (u.result.lex.tokens, origins) |t, o| {
+        if (!std.mem.eql(u8, u.text.text[t.start..t.end], "cnt_q")) continue;
+        try std.testing.expect(o.expansion != 0);
+        try std.testing.expectEqualStrings("rtl/top.sv", pp.files.items[o.file].path);
+        try std.testing.expectEqual(@as(u32, 4), pp.files.items[o.file].lineCol(o.offset).line);
+        found = true;
+        break;
+    }
+    try std.testing.expect(found);
+    try std.testing.expectEqualStrings("timescale", pp.recorded.items[0].name);
+}
+
+test "preprocessor + parser: syntax error inside macro expansion reports the call site and chain" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const fs: MemFs = .{ .files = &.{ .{ "rtl/defs.svh", pp_defs }, .{ "rtl/top.sv", pp_top } } };
+    var pp = zhdl.preproc.Preprocessor.init(a, .{}, fs.loader(), &.{});
+    try pp.defineFromCli("USE_BAD");
+    const u = (try zhdl.frontend.parseFile(a, &f.g, &pp, "rtl/top.sv", .{})).?;
+    try std.testing.expectEqual(@as(usize, 1), u.result.diagnostics.len);
+    var w: std.Io.Writer.Allocating = .init(a);
+    try zhdl.frontend.writeParseDiags(&w.writer, u);
+    const txt = w.written();
+    try std.testing.expect(std.mem.startsWith(u8, txt, "rtl/top.sv:7:14: error: expected expression, found ')'"));
+    try std.testing.expect(std.mem.indexOf(u8, txt, "in expansion of macro `BAD (defined at rtl/top.sv:6:11)") != null);
+}

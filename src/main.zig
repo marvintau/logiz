@@ -1,12 +1,17 @@
-//! zhdl-parse：用一份 .gram 文法解析一个源文件，打印诊断与 CST，并做无损往返检查。
+//! zhdl-parse：预处理 + 解析一个或多个源文件，打印诊断与 CST，并做无损往返检查。
 //!
-//!   zhdl-parse [选项] <grammar.gram> <input>
-//!     --no-dump        不打印 CST
-//!     --sv-type-prescan  启用 SV 的 typedef 预扫描钩子（is_type_name）
-//!     --stats          打印 token 数、事件数、memo 命中等统计
+//!   zhdl-parse [选项] <grammar.gram> <input>...
+//!     -I<dir> / -I <dir>  `include 搜索目录（可多次）
+//!     -D<NAME>[=<VAL>]    预定义宏（可多次）
+//!     -E                  只预处理：把展开后的文本打印到 stdout
+//!     --no-pp             不跑预处理器（输入里有 ` 指令会变成词法错误）
+//!     --no-dump           不打印 CST
+//!     --sv-type-prescan   启用 SV 的 typedef 预扫描钩子（is_type_name）
+//!     --stats             打印 token 数、事件数、memo 命中等统计
 //!
+//! 多个输入文件按顺序处理，共享宏定义（一个编译单元），与常见仿真器行为一致。
 //! 文法在运行时编译（解释器模式），所以改 .gram 不需要重新编译本程序。
-//! 退出码：0 = 解析成功且无诊断且往返一致；1 = 有错误。
+//! 退出码：0 = 全部成功且无诊断且往返一致；1 = 有错误；2 = 用法错误。
 
 const std = @import("std");
 const zhdl = @import("zhdl");
@@ -26,30 +31,44 @@ pub fn main(init: std.process.Init) !void {
     var dump = true;
     var prescan = false;
     var stats = false;
+    var only_pp = false;
+    var no_pp = false;
     var paths: std.ArrayList([]const u8) = .empty;
-    for (args[1..]) |arg| {
-        if (std.mem.eql(u8, arg, "--no-dump")) dump = false else if (std.mem.eql(u8, arg, "--sv-type-prescan")) prescan = true else if (std.mem.eql(u8, arg, "--stats")) stats = true else if (std.mem.startsWith(u8, arg, "--")) {
+    var incdirs: std.ArrayList([]const u8) = .empty;
+    var defines: std.ArrayList([]const u8) = .empty;
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        const eql = std.mem.eql;
+        if (eql(u8, arg, "--no-dump")) {
+            dump = false;
+        } else if (eql(u8, arg, "--sv-type-prescan")) {
+            prescan = true;
+        } else if (eql(u8, arg, "--stats")) {
+            stats = true;
+        } else if (eql(u8, arg, "-E")) {
+            only_pp = true;
+        } else if (eql(u8, arg, "--no-pp")) {
+            no_pp = true;
+        } else if (std.mem.startsWith(u8, arg, "-I") or std.mem.startsWith(u8, arg, "-D")) {
+            var v = arg[2..];
+            if (v.len == 0) {
+                i += 1;
+                if (i >= args.len) usage(errw);
+                v = args[i];
+            }
+            try (if (arg[1] == 'I') &incdirs else &defines).append(a, v);
+        } else if (std.mem.startsWith(u8, arg, "-")) {
             try errw.print("unknown option {s}\n", .{arg});
-            try errw.flush();
-            std.process.exit(2);
+            usage(errw);
         } else try paths.append(a, arg);
     }
-    if (paths.items.len != 2) {
-        try errw.writeAll("usage: zhdl-parse [--no-dump] [--sv-type-prescan] [--stats] <grammar.gram> <input>\n");
-        try errw.flush();
-        std.process.exit(2);
-    }
+    if (paths.items.len < 2) usage(errw);
     const gram_path = paths.items[0];
-    const in_path = paths.items[1];
 
     const cwd = std.Io.Dir.cwd();
     const gram_src = cwd.readFileAlloc(io, gram_path, a, .limited(16 << 20)) catch |e| {
         try errw.print("cannot read {s}: {s}\n", .{ gram_path, @errorName(e) });
-        try errw.flush();
-        std.process.exit(1);
-    };
-    const src = cwd.readFileAlloc(io, in_path, a, .limited(256 << 20)) catch |e| {
-        try errw.print("cannot read {s}: {s}\n", .{ in_path, @errorName(e) });
         try errw.flush();
         std.process.exit(1);
     };
@@ -65,45 +84,63 @@ pub fn main(init: std.process.Init) !void {
         else => return e,
     };
 
-    // 2. 词法 + （可选）钩子预扫描 + 解析
-    const lx = try zhdl.lexer.lex(a, &g, src);
-    var opts: zhdl.engine.Options = .{};
-    var pre: zhdl.sv_hooks.TypeNamePrescan = undefined;
-    if (prescan) {
-        pre = try zhdl.sv_hooks.TypeNamePrescan.init(a, &g, src, lx);
-        opts.hooks = pre.hooksFor();
-    }
-    const res = try zhdl.engine.parseTokens(a, &g, src, lx, opts);
+    // 2. 预处理器（所有输入共享）
+    const fsl: zhdl.frontend.FsLoader = .{ .io = io };
+    var pp = zhdl.preproc.Preprocessor.init(a, .{}, fsl.loader(), incdirs.items);
+    for (defines.items) |d| try pp.defineFromCli(d);
 
-    // 3. 诊断
-    for (res.diagnostics) |d| {
-        const lc = zhdl.lexer.lineCol(src, d.offset);
-        try errw.print("{s}:{d}:{d}: error: {s}\n", .{ in_path, lc.line, lc.col, d.message });
-        try printCaret(errw, src, d.offset, lc.col);
-    }
-    try errw.flush();
+    var failed = false;
+    for (paths.items[1..]) |in_path| {
+        const n_pp_diags = pp.diags.items.len;
+        var text: zhdl.preproc.Output = undefined;
+        if (no_pp) {
+            const src = cwd.readFileAlloc(io, in_path, a, .limited(256 << 20)) catch |e| {
+                try errw.print("cannot read {s}: {s}\n", .{ in_path, @errorName(e) });
+                failed = true;
+                continue;
+            };
+            text = try pp.passthrough(in_path, src);
+        } else {
+            text = (try pp.processFile(in_path)) orelse {
+                try errw.print("cannot read {s}\n", .{in_path});
+                failed = true;
+                continue;
+            };
+        }
+        for (pp.diags.items[n_pp_diags..]) |d| try zhdl.frontend.writeDiag(errw, &pp, d.at, d.message);
+        if (pp.diags.items.len > n_pp_diags) failed = true;
+        if (only_pp) {
+            try out.writeAll(text.text);
+            continue;
+        }
 
-    var failed = res.diagnostics.len > 0;
-    if (res.cst) |c| {
-        if (dump) try c.dump(out);
-        const same = try c.roundTrip(a);
-        try out.print("round-trip: {s} ({d} bytes, {d} tokens, {d} CST nodes)\n", .{ if (same) "OK" else "MISMATCH", src.len, res.lex.tokens.len, c.nodes.len });
-        if (!same) failed = true;
-    } else {
-        try out.writeAll("no CST (parse failed)\n");
-        failed = true;
+        // 3. 词法 + 解析 + 诊断
+        const u = try zhdl.frontend.parseOutput(a, &g, &pp, text, .{ .sv_type_prescan = prescan });
+        try zhdl.frontend.writeParseDiags(errw, u);
+        try errw.flush();
+        if (u.result.diagnostics.len > 0) failed = true;
+
+        if (u.result.cst) |c| {
+            if (dump) try c.dump(out);
+            const same = try u.roundTrip(a);
+            try out.print("{s}: round-trip: {s} ({d} bytes after preprocessing, {d} tokens, {d} CST nodes)\n", .{ in_path, if (same) "OK" else "MISMATCH", text.text.len, u.result.lex.tokens.len, c.nodes.len });
+            if (!same) failed = true;
+        } else {
+            try out.print("{s}: no CST (parse failed)\n", .{in_path});
+            failed = true;
+        }
+        if (stats) try out.print("stats: {d} events, {d} memo entries, {d} memo hits\n", .{ u.result.stats.events, u.result.stats.memo_entries, u.result.stats.memo_hits });
     }
-    if (stats) try out.print("stats: {d} events, {d} memo entries, {d} memo hits\n", .{ res.stats.events, res.stats.memo_entries, res.stats.memo_hits });
+    if (stats and pp.recorded.items.len > 0) {
+        try out.print("recorded directives: {d}\n", .{pp.recorded.items.len});
+    }
     try out.flush();
+    try errw.flush();
     if (failed) std.process.exit(1);
 }
 
-fn printCaret(w: *std.Io.Writer, src: []const u8, off: u32, col: u32) !void {
-    var s: usize = off;
-    while (s > 0 and src[s - 1] != '\n') s -= 1;
-    var e: usize = off;
-    while (e < src.len and src[e] != '\n') e += 1;
-    try w.print("    {s}\n    ", .{src[s..e]});
-    for (1..col) |i| try w.writeByte(if (src[s + i - 1] == '\t') '\t' else ' ');
-    try w.writeAll("^\n");
+fn usage(errw: *std.Io.Writer) noreturn {
+    errw.writeAll("usage: zhdl-parse [-I dir] [-D NAME[=VAL]] [-E] [--no-pp] [--no-dump] [--sv-type-prescan] [--stats] <grammar.gram> <input>...\n") catch {};
+    errw.flush() catch {};
+    std.process.exit(2);
 }
