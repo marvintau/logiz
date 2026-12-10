@@ -43,19 +43,22 @@ zig build test            # 也会跑语料（安静模式：只报与预期不�
 
 | 配置 | 选项 | 含义 |
 |---|---|---|
-| `synth` | `-DSYNTHESIS --translate-off` | 综合工具看到的样子：断言宏展开为空，`// pragma translate_off` 包住的仿真代码被跳过 |
+| `synth` | `-DSYNTHESIS` | 综合工具看到的样子：断言宏展开为空，`// pragma translate_off` 包住的仿真代码被跳过 |
 | `formal` | （无） | 断言宏展开成真正的 `assert/assume/cover property`，覆盖并发断言语法 |
+| `nopragma` | `--no-translate-off`（axi 3 个文件） | 关闭 translate_off pragma 处理，参数检查的 `initial` 块保留 → 预期失败；覆盖关闭开关 |
 | `default` / `extregs` | PicoRV32 专用 | 默认配置 / `-DPICORV32_REGS=picorv32_regs`（外部寄存器堆，ASIC 流程用） |
 
 ## 当前结果（v0.3）
 
-93 个任务：**75 个无诊断通过**，18 个按预期失败，0 个意外。
+96 个任务：**78 个无诊断通过**，18 个按预期失败，0 个意外。
+
+2026-12-10 Marv 决定 translate_off 默认打开：axi 的 3 个 `formal` 任务因此从预期失败变为通过；另加 3 个 `nopragma` 任务（`--no-translate-off`）仍然预期失败。
 
 所有 18 个预期失败都是同一类原因：代码里含有 **`initial` / `final` 块**，按 Marv 的决策 #3
 （不可综合的语法不进文法）被拒绝。它们来自：
 
 - lowRISC / pulp 的 `ASSERT_INIT`、`ASSERT_FINAL` 宏（`formal` 配置下展开成 `initial begin assert … end` / `final …`）；
-- pulp axi 里用 `// pragma translate_off` 包住的参数检查 `initial` 块（不加 `--translate-off` 时）；
+- pulp axi 里用 `// pragma translate_off` 包住的参数检查 `initial` 块（只在 `nopragma` 配置、即 `--no-translate-off` 时）；
 - PicoRV32 默认配置下用 `initial` 给寄存器堆清零（FPGA 初值写法）。
 
 这些文件在 `synth` 配置（或 PicoRV32 的 `extregs` 配置）下全部通过。

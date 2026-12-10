@@ -29,8 +29,8 @@ pub const Config = struct {
     escaped_ident: ?u8 = '\\',
     /// 把 `// pragma translate_off` … `// pragma translate_on` 之间的文本当作不生效区域
     /// （也认 synopsys / synthesis 前缀）。这是综合工具的通行约定：被包起来的是仿真专用代码。
-    /// 默认关闭，CLI 用 --translate-off 打开（是否默认打开由 Marv 决定）。
-    honor_translate_off: bool = false,
+    /// 默认打开（Marv 2026-12-10 的决定），CLI 用 --no-translate-off 关闭。
+    honor_translate_off: bool = true,
     max_include_depth: u32 = 64,
     max_expansion_depth: u32 = 256,
 };
@@ -1140,14 +1140,26 @@ test "recorded directives and source map back to file/line with expansion chain"
     try std.testing.expect(std.mem.endsWith(u8, o.text, "6"));
 }
 
-test "translate_off / translate_on pragmas (opt-in)" {
+test "translate_off / translate_on pragmas (on by default)" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const fs: MemFs = .{ .files = &.{} };
-    var pp = Preprocessor.init(arena.allocator(), .{ .honor_translate_off = true }, fs.loader(), &.{});
+    var pp = Preprocessor.init(arena.allocator(), .{}, fs.loader(), &.{});
     const o = try pp.processText("t.sv", "a\n// pragma translate_off\ninitial $display(1);\n`define GONE 1\n/* synopsys translate_on */\nb");
     try std.testing.expectEqualStrings("a\n// pragma translate_off/* synopsys translate_on */\nb", o.text);
     try std.testing.expect(!pp.isDefined("GONE"));
+    try std.testing.expect(pp.checkCoverage());
+}
+
+test "translate_off / translate_on pragmas (--no-translate-off keeps the text)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const fs: MemFs = .{ .files = &.{} };
+    var pp = Preprocessor.init(arena.allocator(), .{ .honor_translate_off = false }, fs.loader(), &.{});
+    const o = try pp.processText("t.sv", "a\n// pragma translate_off\nx = 1;\n`define KEPT 1\n/* synopsys translate_on */\nb");
+    // 被包住的代码保留下来；`define 指令照常被预处理器消费
+    try std.testing.expect(std.mem.indexOf(u8, o.text, "x = 1;") != null);
+    try std.testing.expect(pp.isDefined("KEPT"));
     try std.testing.expect(pp.checkCoverage());
 }
 

@@ -40,14 +40,14 @@ pub fn parseManifest(a: std.mem.Allocator, dir: []const u8, text: []const u8) ![
         const file = it.next() orelse return error.BadManifest;
         var inc: std.ArrayList([]const u8) = .empty;
         var defs: std.ArrayList([]const u8) = .empty;
-        var tro = false;
+        var tro = true; // 与 CLI 一致：默认打开
         while (it.next()) |fl| {
             if (std.mem.startsWith(u8, fl, "-I")) {
                 try inc.append(a, try std.fs.path.join(a, &.{ dir, fl[2..] }));
             } else if (std.mem.startsWith(u8, fl, "-D")) {
                 try defs.append(a, fl[2..]);
-            } else if (std.mem.eql(u8, fl, "--translate-off")) {
-                tro = true;
+            } else if (std.mem.eql(u8, fl, "--no-translate-off")) {
+                tro = false;
             } else return error.BadManifest;
         }
         try jobs.append(a, .{

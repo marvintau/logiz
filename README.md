@@ -31,7 +31,7 @@ zig build emit-ir                          # 把生成的 IR 写到 zig-out/gen/
 ./zig-out/bin/gramc grammars/sv_subset.gram --rules                         # 检查文法
 ```
 
-`zhdl-parse` 选项：`-I dir`、`-D NAME[=VAL]`、`-E`、`--translate-off`（跳过 `// pragma translate_off … translate_on`）、
+`zhdl-parse` 选项：`-I dir`、`-D NAME[=VAL]`、`-E`、`--no-translate-off`（不跳过 `// pragma translate_off … translate_on` 之间的代码；默认跳过）、
 `--no-pp`、`--generated`、`--no-dump`、`--stats`、`--sv-type-prescan`。多个输入文件共享宏定义（一个编译单元）。
 退出码：0 = 无诊断且往返一致；1 = 有错误；2 = 用法错误。
 
@@ -43,7 +43,7 @@ zig build emit-ir                          # 把生成的 IR 写到 zig-out/gen/
 | source map | 每个 token → (文件, 偏移, 最内层宏展开)；诊断报原始 file:line:col，并逐层打印"in expansion of macro `X` (defined at …), called at …" |
 | 文法 | 见 `grammars/sv_subset.gram` 文件头的覆盖清单：package/interface/modport、non-ANSI 端口、generate、function/task、struct/union/enum、各种循环、赋值模式、流运算符、立即/并发断言与 property/sequence 运算符表 …… 145 条规则、174 种 CST 节点 |
 | 生成的解析器 | 构建时 `gramc --emit-zig` → comptime 特化；与解释器结果逐字节相同（差分测试覆盖整个语料） |
-| 测试 | 12 单元 + 25 集成 + 语料 93 个任务（75 通过、18 按预期拒绝、0 意外）+ 差分 93/93 一致 |
+| 测试 | 12 单元 + 25 集成 + 语料 96 个任务（78 通过、18 按预期拒绝、0 意外）+ 差分 96/96 一致 |
 | 速度（ReleaseFast，1.9 MiB 语料） | 词法 239 MiB/s；词法+解析：解释器 21.7 MiB/s，生成的 35.1 MiB/s（1.62×）；预处理 ~31 ms |
 
 ## 目录
@@ -82,7 +82,7 @@ zig build emit-ir                          # 把生成的 IR 写到 zig-out/gen/
 - **系统任务/函数调用**（`$clog2`、`$bits`、`$error`、`$display`……）语法上一律当作普通调用接受——它们是*名字*不是语法；
   哪些可综合由语义层按名字判断。`$error/$fatal` 也接受为模块级 elaboration 任务。
 - **字符串字面量**作为常量接受（参数值、`$error("…")` 实参），但 `string` 类型不收。
-- **`// pragma translate_off`**（也认 `synopsys`/`synthesis`）：预处理器支持，但**默认关闭**（`--translate-off` 打开）。
+- **`// pragma translate_off`**（也认 `synopsys`/`synthesis`）：**默认打开**（Marv 2026-12-10 决定），`--no-translate-off` 关闭。
   语料的 `synth` 配置打开了它。
 - `default clocking … endclocking` 收（断言需要），一般的 `clocking` 块不收。
 

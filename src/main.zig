@@ -5,7 +5,8 @@
 //!     -I<dir> / -I <dir>  `include 搜索目录（可多次）
 //!     -D<NAME>[=<VAL>]    预定义宏（可多次）
 //!     -E                  只预处理：把展开后的文本打印到 stdout
-//!     --translate-off     跳过 // pragma translate_off … translate_on 之间的代码（综合约定）
+//!     --no-translate-off  不跳过 // pragma translate_off … translate_on 之间的代码
+//!                         （默认跳过，与综合工具一致；--translate-off 仍接受，表示默认行为）
 //!     --no-pp             不跑预处理器（输入里有 ` 指令会变成词法错误）
 //!     --no-dump           不打印 CST
 //!     --sv-type-prescan   启用 SV 的 typedef 预扫描钩子（is_type_name）
@@ -37,7 +38,7 @@ pub fn main(init: std.process.Init) !void {
     var stats = false;
     var only_pp = false;
     var no_pp = false;
-    var translate_off = false;
+    var translate_off = true;
     var generated = false;
     var paths: std.ArrayList([]const u8) = .empty;
     var incdirs: std.ArrayList([]const u8) = .empty;
@@ -58,6 +59,8 @@ pub fn main(init: std.process.Init) !void {
             generated = true;
         } else if (eql(u8, arg, "--translate-off")) {
             translate_off = true;
+        } else if (eql(u8, arg, "--no-translate-off")) {
+            translate_off = false;
         } else if (eql(u8, arg, "--no-pp")) {
             no_pp = true;
         } else if (std.mem.startsWith(u8, arg, "-I") or std.mem.startsWith(u8, arg, "-D")) {
@@ -168,7 +171,7 @@ pub fn main(init: std.process.Init) !void {
 }
 
 fn usage(errw: *std.Io.Writer) noreturn {
-    errw.writeAll("usage: zhdl-parse [--generated] [-I dir] [-D NAME[=VAL]] [-E] [--translate-off] [--no-pp] [--no-dump] [--sv-type-prescan] [--stats] <grammar.gram> <input>...   (with --generated: no grammar argument)\n") catch {};
+    errw.writeAll("usage: zhdl-parse [--generated] [-I dir] [-D NAME[=VAL]] [-E] [--no-translate-off] [--no-pp] [--no-dump] [--sv-type-prescan] [--stats] <grammar.gram> <input>...   (with --generated: no grammar argument)\n") catch {};
     errw.flush() catch {};
     std.process.exit(2);
 }
