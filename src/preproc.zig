@@ -1,21 +1,21 @@
-//! preproc.zig — SystemVerilog 预处理器（IEEE 1800-2023 第 22 章），在词法/解析之前独立运行。
+//! preproc.zig — SystemVerilog preprocessor (IEEE 1800-2023 clause 22), run on its own before lexing and parsing.
 //!
-//! 设计：
-//!   * 按文本工作：输入是源文件，输出是一段"展开后的文本"＋一张 source map。
-//!     之后的词法器、解析器完全不知道预处理器的存在（它们只看展开后的文本）。
-//!   * source map：输出文本被切成若干 Segment，每段指回某个"缓冲区"（源文件或一次宏展开的文本）
-//!     中的位置。宏展开记录 Expansion{宏名, 定义位置, 调用位置}，调用位置本身又是一个缓冲区位置，
-//!     所以任何输出字节都能还原出 "file:line:col" 加完整的展开链。
-//!   * 无损：每个源文件的每一个字节都被记录在一个 FileSpan 里（copied / directive / inactive /
-//!     macro_call），并且这些 span 首尾相接覆盖整个文件——测试会检查这一点。
-//!   * 语言无关的部分（指令前缀字符、注释和字符串语法、转义标识符）放在 Config 里；
-//!     指令名本身（define/ifdef/include……）按 SV 实现。
+//! Design:
+//!   * Text in, text out: the input is a source file; the output is a stretch of expanded text plus a source map.
+//!     The lexer and parser that follow know nothing about the preprocessor (they only see the expanded text).
+//!   * Source map: the output text is split into Segments, each pointing back at a position in some buffer
+//!     (a source file, or the text of one macro expansion). A macro expansion records Expansion{macro name, definition site, call site}.
+//!     The call site is itself a buffer position, so any output byte can be restored to "file:line:col" plus the full expansion chain.
+//!   * Lossless: every byte of every source file is recorded in a FileSpan (copied / directive / inactive /
+//!     macro_call), and those spans abut and cover the whole file — tests check this.
+//!   * The language-agnostic parts (directive prefix character, comment and string syntax, escaped identifiers) live in Config;
+//!     the directive names themselves (define/ifdef/include…) are implemented for SV.
 //!
-//! 支持：`define（带参数与默认参数）、`undef、`undefineall、`ifdef/`ifndef/`elsif/`else/`endif
-//! （含 1800-2023 的 `ifdef (A && !B) 表达式）、`include "f" / <f>（-I 搜索路径、循环检测、深度限制）、
-//! `timescale、`default_nettype、`resetall、`celldefine、`endcelldefine、`unconnected_drive、
-//! `nounconnected_drive、`pragma、`line、`begin_keywords、`end_keywords（记录，不影响解析）、
-//! `__FILE__、`__LINE__、宏体里的 `` 粘贴、`" 字符串化、`\`" 转义引号、行尾 \ 续行、-D 预定义宏。
+//! Supported: `define (with parameters and default arguments), `undef, `undefineall, `ifdef/`ifndef/`elsif/`else/`endif
+//! (including the 1800-2023 `ifdef (A && !B) expression), `include "f" / <f> (-I search path, cycle detection, depth limit),
+//! `timescale, `default_nettype, `resetall, `celldefine, `endcelldefine, `unconnected_drive,
+//! `nounconnected_drive, `pragma, `line, `begin_keywords, `end_keywords (recorded; they do not affect parsing),
+//! `__FILE__, `__LINE__, `` pasting inside a macro body, `" stringification, `\`" escaped quotes, trailing-\ line continuation, -D predefined macros.
 
 const std = @import("std");
 
@@ -25,20 +25,20 @@ pub const Config = struct {
     block_open: []const u8 = "/*",
     block_close: []const u8 = "*/",
     string_quote: u8 = '"',
-    /// 转义标识符的起始字符（SV：\foo 一直到空白）；null = 语言没有这种东西
+    /// Start character of an escaped identifier (SV: \foo runs until whitespace); null = the language has no such thing
     escaped_ident: ?u8 = '\\',
-    /// 把 `// pragma translate_off` … `// pragma translate_on` 之间的文本当作不生效区域
-    /// （也认 synopsys / synthesis 前缀）。这是综合工具的通行约定：被包起来的是仿真专用代码。
-    /// 默认打开（Marv 2026-12-10 的决定），CLI 用 --no-translate-off 关闭。
+    /// Treat text between `// pragma translate_off` … `// pragma translate_on` as an inactive region
+    /// (synopsys / synthesis prefixes are recognized too). This is the usual synthesis-tool convention: the wrapped code is simulation-only.
+    /// On by default (Marv's decision, 2026-12-10); the CLI turns it off with --no-translate-off.
     honor_translate_off: bool = true,
     max_include_depth: u32 = 64,
     max_expansion_depth: u32 = 256,
 };
 
-/// 读文件的接口：CLI 用真实文件系统，测试用内存里的文件表。
+/// File-reading interface: the CLI uses the real filesystem; tests use an in-memory file table.
 pub const Loader = struct {
     ctx: ?*anyopaque,
-    /// 找不到返回 null
+    /// Returns null when the file is not found.
     read: *const fn (ctx: ?*anyopaque, a: std.mem.Allocator, path: []const u8) ?[]const u8,
 };
 
@@ -46,7 +46,7 @@ pub const FileId = u16;
 pub const BufId = u32;
 pub const no_buf: BufId = std.math.maxInt(BufId);
 
-/// 某个缓冲区里的一个位置。
+/// A position inside some buffer.
 pub const TextRef = struct { buf: BufId, offset: u32 };
 
 pub const SourceFile = struct {
@@ -55,7 +55,7 @@ pub const SourceFile = struct {
     line_starts: []const u32,
 
     pub fn lineCol(f: SourceFile, off: u32) struct { line: u32, col: u32 } {
-        // 二分查找 off 所在的行
+        // Binary search for the line that contains off.
         var lo: usize = 0;
         var hi: usize = f.line_starts.len;
         while (hi - lo > 1) {
@@ -73,21 +73,21 @@ pub const Buffer = struct {
 
 pub const Expansion = struct {
     macro: []const u8,
-    /// 宏体在定义处的位置（-D 定义的宏为 no_buf）
+    /// Where the macro body sits at its definition (-D macros use no_buf).
     def: TextRef,
-    /// 调用点（反引号所在位置），可能在另一个展开里
+    /// Call site (where the backtick is), which may itself be inside another expansion.
     call: TextRef,
 };
 
-/// 输出文本 [out_start, out_end) 来自 buf 的 [buf_offset, …)。
+/// Output text [out_start, out_end) comes from buf at [buf_offset, …).
 pub const Segment = struct { out_start: u32, out_end: u32, buf: BufId, buf_offset: u32 };
 
 pub const SpanKind = enum { copied, directive, inactive, macro_call };
-/// 源文件里的一段，以及它的去向。
+/// A span of a source file, and where it went.
 pub const FileSpan = struct { file: FileId, start: u32, end: u32, kind: SpanKind };
 
 pub const Recorded = struct {
-    /// "timescale"、"default_nettype"……
+    /// "timescale", "default_nettype", …
     name: []const u8,
     args: []const u8,
     at: TextRef,
@@ -114,13 +114,13 @@ const Cond = struct {
 
 pub const Error = error{OutOfMemory};
 
-/// 一个源文件预处理完的结果。
+/// The result of preprocessing one source file.
 pub const Output = struct {
     pp: *const Preprocessor,
     text: []const u8,
     segments: []const Segment,
 
-    /// 输出偏移 → 所在缓冲区位置
+    /// Output offset → position in its buffer.
     pub fn locate(o: Output, out_off: u32) TextRef {
         const segs = o.segments;
         if (segs.len == 0) return .{ .buf = no_buf, .offset = 0 };
@@ -131,12 +131,12 @@ pub const Output = struct {
             if (segs[mid].out_start <= out_off) lo = mid else hi = mid;
         }
         const s = segs[lo];
-        // 落在两段之间（或文件末尾）时，取该段末尾
+        // When the offset falls between two segments (or at end of file), use the end of this segment.
         const d = @min(out_off -| s.out_start, s.out_end - s.out_start);
         return .{ .buf = s.buf, .offset = s.buf_offset + d };
     }
 
-    /// 输出偏移 → token 的来源：文件位置（宏展开的话是最外层调用点）+ 最内层展开 id（0 = 不是宏展开）。
+    /// Output offset → a token's origin: a file position (the outermost call site, if it came from a macro) plus the innermost expansion id (0 = not a macro expansion).
     pub fn origin(o: Output, out_off: u32) Origin {
         const r = o.locate(out_off);
         return o.pp.originOf(r);
@@ -146,7 +146,7 @@ pub const Output = struct {
 pub const Origin = struct {
     file: FileId,
     offset: u32,
-    /// 0 = 直接来自文件；否则 = expansions 下标 + 1
+    /// 0 = came straight from a file; otherwise = expansions index + 1
     expansion: u32,
 };
 
@@ -164,7 +164,7 @@ pub const Preprocessor = struct {
     diags: std.ArrayList(Diag) = .empty,
     spans: std.ArrayList(FileSpan) = .empty,
 
-    // 每次 processFile 的输出
+    // Output of the current processFile.
     out: std.ArrayList(u8) = .empty,
     segments: std.ArrayList(Segment) = .empty,
 
@@ -188,7 +188,7 @@ pub const Preprocessor = struct {
         return self.macros.contains(name);
     }
 
-    /// 预处理一个顶层文件。宏定义在多次调用之间保留（同一个编译单元）。
+    /// Preprocess one top-level file. Macro definitions persist across calls (one compilation unit).
     pub fn processFile(self: *Preprocessor, path: []const u8) Error!?Output {
         self.out = .empty;
         self.segments = .empty;
@@ -200,7 +200,7 @@ pub const Preprocessor = struct {
         return .{ .pp = self, .text = self.out.items, .segments = self.segments.items };
     }
 
-    /// 同上，但源文本直接给出（测试用）。
+    /// Same as above, but the source text is given directly (for tests).
     pub fn processText(self: *Preprocessor, path: []const u8, text: []const u8) Error!Output {
         self.out = .empty;
         self.segments = .empty;
@@ -208,7 +208,7 @@ pub const Preprocessor = struct {
         return .{ .pp = self, .text = self.out.items, .segments = self.segments.items };
     }
 
-    /// 不做任何预处理，原样通过（--no-pp），但仍登记文件以便诊断定位。
+    /// Do no preprocessing and pass the text through unchanged (--no-pp), but still register the file so diagnostics can be located.
     pub fn passthrough(self: *Preprocessor, path: []const u8, text: []const u8) Error!Output {
         self.out = .empty;
         self.segments = .empty;
@@ -236,9 +236,9 @@ pub const Preprocessor = struct {
         return @intCast(self.bufs.items.len - 1);
     }
 
-    // ───────────────────────── 位置解析与诊断 ─────────────────────────
+    // ───────────────────────── Location resolution and diagnostics ─────────────────────────
 
-    /// 一直沿调用点往外走，直到落在真实文件里。
+    /// Walk outward along call sites until the position lands in a real file.
     pub fn originOf(self: *const Preprocessor, r: TextRef) Origin {
         if (r.buf == no_buf) return .{ .file = 0, .offset = 0, .expansion = 0 };
         var cur = r;
@@ -260,14 +260,14 @@ pub const Preprocessor = struct {
         try w.print("{s}:{d}:{d}", .{ sf.path, lc.line, lc.col });
     }
 
-    /// 打印 "file:line:col"（宏展开时是最外层调用点）。
+    /// Print "file:line:col" (the outermost call site, when the text came from a macro).
     pub fn writeLocation(self: *const Preprocessor, w: *std.Io.Writer, r: TextRef) !void {
         if (r.buf == no_buf) return w.writeAll("<command line>");
         const o = self.originOf(r);
         try self.fileLoc(w, o.file, o.offset);
     }
 
-    /// 打印展开链：每一层 "note: in expansion of macro `X` (defined at f:l:c)"，由内向外。
+    /// Print the expansion chain: one "note: in expansion of macro `X` (defined at f:l:c)" per level, innermost first.
     pub fn writeExpansionChain(self: *const Preprocessor, w: *std.Io.Writer, r: TextRef) !void {
         if (r.buf == no_buf) return;
         var cur = r;
@@ -293,20 +293,20 @@ pub const Preprocessor = struct {
         try self.diags.append(self.a, .{ .at = at, .message = try std.fmt.allocPrint(self.a, fmt, args) });
     }
 
-    // ───────────────────────── 输出 ─────────────────────────
+    // ───────────────────────── Output ─────────────────────────
 
     fn emitting(self: *const Preprocessor) bool {
         return self.cond.items.len == 0 or self.cond.items[self.cond.items.len - 1].active;
     }
 
-    /// 把 buf[start..end) 原样拷到输出，并记录 segment。
+    /// Copy buf[start..end) to the output as-is, and record a segment.
     fn emit(self: *Preprocessor, buf: BufId, start: u32, end: u32) Error!void {
         if (end <= start) return;
         const text = self.bufs.items[buf].text;
         const out_start: u32 = @intCast(self.out.items.len);
         try self.out.appendSlice(self.a, text[start..end]);
         const out_end: u32 = @intCast(self.out.items.len);
-        // 与上一段连续就合并
+        // Merge with the previous segment when they are contiguous.
         if (self.segments.items.len > 0) {
             const last = &self.segments.items[self.segments.items.len - 1];
             if (last.buf == buf and last.out_end == out_start and last.buf_offset + (last.out_end - last.out_start) == start) {
@@ -334,7 +334,7 @@ pub const Preprocessor = struct {
         }
     }
 
-    /// 普通文本 [start, end)：生效区域拷贝，否则跳过。
+    /// Ordinary text [start, end): copy it when the region is active, otherwise skip it.
     fn flushText(self: *Preprocessor, buf: BufId, start: u32, end: u32) Error!void {
         if (self.emitting()) {
             try self.emit(buf, start, end);
@@ -342,7 +342,7 @@ pub const Preprocessor = struct {
         } else try self.span(buf, start, end, .inactive);
     }
 
-    // ───────────────────────── 词法小工具（按 Config） ─────────────────────────
+    // ───────────────────────── Small lexer helpers (driven by Config) ─────────────────────────
 
     fn isIdStart(c: u8) bool {
         return std.ascii.isAlphabetic(c) or c == '_';
@@ -370,7 +370,7 @@ pub const Preprocessor = struct {
         while (j < text.len and text[j] != '\n') j += 1;
         return j;
     }
-    /// 从 i（引号处）跳过一个字符串字面量，返回结束位置（含右引号）。
+    /// From i (on the quote), skip one string literal and return the end position (including the closing quote).
     fn stringEnd(self: *const Preprocessor, text: []const u8, i: usize) usize {
         var j = i + 1;
         while (j < text.len) : (j += 1) {
@@ -382,7 +382,7 @@ pub const Preprocessor = struct {
         }
         return j;
     }
-    /// 若 i 处是注释/字符串/转义标识符，返回它的结束位置；否则 null。
+    /// If i is a comment, string, or escaped identifier, return its end position; otherwise null.
     fn skipOpaque(self: *const Preprocessor, text: []const u8, i: usize) ?usize {
         const rest = text[i..];
         if (std.mem.startsWith(u8, rest, self.cfg.line_comment)) return lineEnd(text, i);
@@ -401,10 +401,10 @@ pub const Preprocessor = struct {
 
     // ───────────────────────── translate_off / translate_on ─────────────────────────
 
-    /// 注释文本是否是 `// (pragma|synopsys|synthesis) <what>`（块注释同理）。
+    /// Whether the comment text is `// (pragma|synopsys|synthesis) <what>` (block comments work the same way).
     fn isPragma(comment: []const u8, what: []const u8) bool {
         var t = comment;
-        if (t.len >= 2) t = t[2..]; // 去掉 // 或 /*
+        if (t.len >= 2) t = t[2..]; // Drop // or /*.
         if (std.mem.endsWith(u8, t, "*/")) t = t[0 .. t.len - 2];
         var it = std.mem.tokenizeAny(u8, t, " \t\r\n");
         const prefix = it.next() orelse return false;
@@ -413,7 +413,7 @@ pub const Preprocessor = struct {
         return std.mem.eql(u8, word, what);
     }
 
-    /// 从 from 开始找下一个 translate_on 注释，返回它的起始位置（找不到返回 text.len）。
+    /// From `from`, find the next translate_on comment and return its start (text.len if none).
     fn findPragma(self: *const Preprocessor, text: []const u8, from: usize, what: []const u8) usize {
         var j = from;
         while (j < text.len) {
@@ -425,16 +425,16 @@ pub const Preprocessor = struct {
         return text.len;
     }
 
-    // ───────────────────────── 主循环 ─────────────────────────
+    // ───────────────────────── Main loop ─────────────────────────
 
     fn processBuf(self: *Preprocessor, buf: BufId) Error!void {
         const text = self.bufs.items[buf].text;
         var i: usize = 0;
-        var run: usize = 0; // 尚未输出的普通文本起点
+        var run: usize = 0; // Start of ordinary text not yet emitted.
         while (i < text.len) {
             if (self.skipOpaque(text, i)) |e| {
                 if (self.cfg.honor_translate_off and self.emitting() and isPragma(text[i..e], "translate_off")) {
-                    // 注释本身照常输出（它是 trivia），之后直到 translate_on 注释之前都跳过
+                    // The comment itself is still emitted (it is trivia); everything after it, up to the translate_on comment, is skipped.
                     try self.flushText(buf, @intCast(run), @intCast(e));
                     const on = self.findPragma(text, e, "translate_on");
                     try self.span(buf, @intCast(e), @intCast(on), .inactive);
@@ -452,7 +452,7 @@ pub const Preprocessor = struct {
             }
             const name_end = identEnd(text, i + 1);
             if (name_end == i + 1) {
-                i += 1; // 孤立的反引号：留给词法器去报错
+                i += 1; // A lone backtick: leave it for the lexer to report.
                 continue;
             }
             try self.flushText(buf, @intCast(run), @intCast(i));
@@ -463,13 +463,13 @@ pub const Preprocessor = struct {
         try self.flushText(buf, @intCast(run), @intCast(text.len));
     }
 
-    /// 处理 text[at] 处的 `name（name_end 是名字之后的位置），返回处理完之后的位置。
+    /// Handle `name at text[at] (name_end is the position after the name), and return the position after it has been handled.
     fn directive(self: *Preprocessor, buf: BufId, at: usize, name: []const u8, name_end: usize) Error!usize {
         const text = self.bufs.items[buf].text;
         const ref: TextRef = .{ .buf = buf, .offset = @intCast(at) };
         const S = std.mem.eql;
 
-        // 条件编译指令：不管当前区域是否生效都要处理（为了正确配对）
+        // Conditional-compilation directives are handled whether or not the current region is active (so they pair correctly).
         if (S(u8, name, "ifdef") or S(u8, name, "ifndef") or S(u8, name, "elsif")) {
             const r = try self.condExpr(buf, name_end);
             const parent = self.emitting();
@@ -504,7 +504,7 @@ pub const Preprocessor = struct {
         }
 
         if (!self.emitting()) {
-            // 不生效区域里的其它指令/宏调用：整体当作被跳过的文本（但 `define 要吃掉续行）
+            // Other directives and macro calls in an inactive region: treat the whole thing as skipped text (but `define still consumes line continuations).
             var e = name_end;
             if (S(u8, name, "define")) e = defineEnd(text, name_end);
             try self.span(buf, @intCast(at), @intCast(e), .inactive);
@@ -540,12 +540,12 @@ pub const Preprocessor = struct {
             try self.span(buf, @intCast(at), @intCast(name_end), .macro_call);
             return name_end;
         }
-        // 只记录、不影响解析的编译器指令
+        // Compiler directives that are only recorded and do not affect parsing.
         const rest_of_line = [_][]const u8{ "timescale", "default_nettype", "pragma", "line", "begin_keywords", "unconnected_drive" };
         const no_args = [_][]const u8{ "resetall", "celldefine", "endcelldefine", "nounconnected_drive", "end_keywords" };
         for (rest_of_line) |d| if (S(u8, name, d)) {
             var e = lineEnd(text, name_end);
-            // 行尾注释不算参数（但仍属于这条指令，不会进入输出）
+            // A trailing comment is not an argument (but it still belongs to this directive and does not enter the output).
             const line = text[name_end..e];
             const args_end = if (std.mem.indexOf(u8, line, self.cfg.line_comment)) |c| name_end + c else e;
             if (e > 0 and e <= text.len and e > name_end and text[e - 1] == '\r') e -= 1;
@@ -556,13 +556,13 @@ pub const Preprocessor = struct {
         for (no_args) |d| if (S(u8, name, d)) {
             try self.recorded.append(self.a, .{ .name = name, .args = "", .at = ref });
             if (S(u8, name, "resetall")) {
-                // `resetall 把编译器指令恢复默认：这里只在记录里体现
+                // `resetall restores compiler directives to their defaults: that shows up only in the record here.
             }
             try self.span(buf, @intCast(at), @intCast(name_end), .directive);
             return name_end;
         };
 
-        // 宏调用
+        // Macro call
         const m = self.macros.get(name) orelse {
             try self.diag(ref, "undefined macro or unknown directive `{s}", .{name});
             try self.span(buf, @intCast(at), @intCast(name_end), .macro_call);
@@ -603,7 +603,7 @@ pub const Preprocessor = struct {
         return end;
     }
 
-    /// 新建一个展开缓冲区并递归处理（重新扫描其中的宏调用和指令）。
+    /// Create a new expansion buffer and process it recursively (rescanning macro calls and directives inside it).
     fn expandText(self: *Preprocessor, call: TextRef, name: []const u8, def: TextRef, text: []const u8) Error!void {
         try self.expansions.append(self.a, .{ .macro = name, .def = def, .call = call });
         try self.bufs.append(self.a, .{ .text = text, .kind = .{ .expansion = @intCast(self.expansions.items.len - 1) } });
@@ -612,7 +612,7 @@ pub const Preprocessor = struct {
 
     // ───────────────────────── `define ─────────────────────────
 
-    /// `define 的结束位置（处理 \ 续行），不含换行符。
+    /// End position of a `define (honoring \ line continuations), not including the newline.
     fn defineEnd(text: []const u8, from: usize) usize {
         var j = from;
         while (j < text.len) : (j += 1) {
@@ -638,7 +638,7 @@ pub const Preprocessor = struct {
         var i = ne;
         var formals: std.ArrayList(Formal) = .empty;
         var has_params = false;
-        // 形参表：左括号必须紧跟宏名（中间有空格就是宏体的一部分）
+        // Formal-parameter list: the '(' must sit right against the macro name (a space in between is part of the macro body).
         if (i < end and text[i] == '(') {
             has_params = true;
             i += 1;
@@ -657,7 +657,7 @@ pub const Preprocessor = struct {
                 i = skipSpace(text, fe);
                 var default: ?[]const u8 = null;
                 if (i < end and text[i] == '=') {
-                    // 默认值：到顶层的 ',' 或 ')' 为止
+                    // Default value: up to the top-level ',' or ')'.
                     const ds = i + 1;
                     var depth: i32 = 0;
                     var j = ds;
@@ -691,7 +691,7 @@ pub const Preprocessor = struct {
                 return end;
             }
         }
-        // 宏体：去掉续行的反斜杠、去掉行注释（字符串外）
+        // Macro body: drop continuation backslashes, and drop line comments (outside strings).
         var body: std.ArrayList(u8) = .empty;
         var j = i;
         while (j < end) {
@@ -701,7 +701,7 @@ pub const Preprocessor = struct {
                 continue;
             }
             if (std.mem.startsWith(u8, text[j..], self.cfg.line_comment)) {
-                // 行注释吃到本行末尾，但续行仍然有效
+                // A line comment runs to the end of this line, but a continuation is still in effect.
                 var k = j;
                 while (k < end and text[k] != '\n') {
                     if (text[k] == '\\' and k + 1 < text.len and (text[k + 1] == '\n' or text[k + 1] == '\r')) break;
@@ -730,7 +730,7 @@ pub const Preprocessor = struct {
         return end;
     }
 
-    /// 解析 ( a, b, c ) —— 返回去掉首尾空白的实参文本。
+    /// Parse ( a, b, c ) — return the actual-argument texts with surrounding whitespace trimmed.
     fn parseActuals(self: *Preprocessor, text: []const u8, open: usize) Error!?struct { args: []const []const u8, end: usize } {
         var args: std.ArrayList([]const u8) = .empty;
         var depth: i32 = 0;
@@ -759,9 +759,9 @@ pub const Preprocessor = struct {
         return null;
     }
 
-    /// 形参替换 + `` 粘贴 + `" 字符串化。普通字符串里不替换；`"…`" 里面替换。
+    /// Formal substitution + `` pasting + `" stringification. No substitution inside ordinary strings; substitution does happen inside `"…`".
     fn substitute(self: *Preprocessor, m: Macro, actuals_in: []const []const u8, call: TextRef) Error![]const u8 {
-        // 补齐实参：空实参或缺失的实参用默认值
+        // Fill in actuals: an empty or missing actual uses the default.
         var actuals = try self.a.alloc([]const u8, m.formals.len);
         if (actuals_in.len > m.formals.len and !(m.formals.len == 0 and actuals_in.len == 1 and actuals_in[0].len == 0))
             try self.diag(call, "too many arguments for macro `{s} (expected {d}, got {d})", .{ m.name, m.formals.len, actuals_in.len });
@@ -772,7 +772,7 @@ pub const Preprocessor = struct {
             } else if (f.default) |d| {
                 actuals[k] = d;
             } else if (given != null) {
-                actuals[k] = ""; // 显式给了空实参
+                actuals[k] = ""; // An empty actual was given explicitly.
             } else {
                 try self.diag(call, "missing argument '{s}' for macro `{s}", .{ f.name, m.name });
                 actuals[k] = "";
@@ -786,7 +786,7 @@ pub const Preprocessor = struct {
             const c = body[i];
             if (c == dc and i + 1 < body.len) {
                 const n = body[i + 1];
-                if (n == dc) { // `` 粘贴：直接删掉
+                if (n == dc) { // `` paste: just delete it
                     i += 2;
                     continue;
                 }
@@ -800,14 +800,14 @@ pub const Preprocessor = struct {
                     i += 4;
                     continue;
                 }
-                if (isIdStart(n)) { // `NAME：宏名，不替换
+                if (isIdStart(n)) { // `NAME: a macro name, do not substitute
                     const e = identEnd(body, i + 1);
                     try out.appendSlice(self.a, body[i..e]);
                     i = e;
                     continue;
                 }
             }
-            if (c == self.cfg.string_quote) { // 普通字符串：原样
+            if (c == self.cfg.string_quote) { // Ordinary string: copy as-is
                 const e = self.stringEnd(body, i);
                 try out.appendSlice(self.a, body[i..e]);
                 i = e;
@@ -836,9 +836,9 @@ pub const Preprocessor = struct {
         return out.items;
     }
 
-    // ───────────────────────── `ifdef 表达式 ─────────────────────────
+    // ───────────────────────── `ifdef expressions ─────────────────────────
 
-    /// `ifdef NAME 或 1800-2023 的 `ifdef ( A && (B || !C) )
+    /// `ifdef NAME, or the 1800-2023 form `ifdef ( A && (B || !C) )
     fn condExpr(self: *Preprocessor, buf: BufId, from: usize) Error!struct { value: bool, end: usize } {
         const text = self.bufs.items[buf].text;
         var i = skipHSpace(text, from);
@@ -938,7 +938,7 @@ pub const Preprocessor = struct {
             path = text[s + 1 .. @min(ce, text.len)];
             e = @min(ce + 1, text.len);
         } else if (s < text.len and text[s] == self.cfg.directive_char) {
-            // `include `MACRO：展开宏得到文件名
+            // `include `MACRO: expand the macro to get the file name.
             const me = identEnd(text, s + 1);
             if (self.macros.get(text[s + 1 .. me])) |m| {
                 const t = std.mem.trim(u8, m.body, " \t\"<>");
@@ -956,7 +956,7 @@ pub const Preprocessor = struct {
             try self.diag(ref, "`include nested too deeply (limit {d})", .{self.cfg.max_include_depth});
             return e;
         }
-        // 搜索顺序：当前文件所在目录、-I 目录（按顺序）、原样路径
+        // Search order: the current file's directory, -I directories (in order), then the path as written.
         const cur_file = self.files.items[self.originOf(ref).file].path;
         const dir = std.fs.path.dirname(cur_file) orelse ".";
         var candidates: std.ArrayList([]const u8) = .empty;
@@ -1000,13 +1000,13 @@ pub const Preprocessor = struct {
         _ = len;
     }
 
-    // ───────────────────────── 自检 ─────────────────────────
+    // ───────────────────────── Self-check ─────────────────────────
 
-    /// 每个源文件都被 FileSpan 首尾相接、完整覆盖（无损的另一半保证）。
+    /// Every source file is covered completely by abutting FileSpans (the other half of the lossless guarantee).
     pub fn checkCoverage(self: *const Preprocessor) bool {
         for (self.files.items, 0..) |f, fid| {
             var pos: u32 = 0;
-            // 同一文件的 span 可能被 include 打断成多段，但按出现顺序应首尾相接
+            // Spans of the same file may be split into several runs by includes, but in order of appearance they should abut.
             for (self.spans.items) |s| if (s.file == fid) {
                 if (s.start != pos) return false;
                 pos = s.end;
@@ -1017,7 +1017,7 @@ pub const Preprocessor = struct {
     }
 };
 
-// ═════════════════════════════ 测试 ═════════════════════════════
+// ═════════════════════════════ Tests ═════════════════════════════
 
 const MemFs = struct {
     files: []const [2][]const u8,
@@ -1102,7 +1102,7 @@ test "include: search path, guards, cycle detection" {
     const o = try pp.processText("top.sv", "`include \"defs.svh\"\n`include \"defs.svh\"\nw=`WIDTH;");
     try std.testing.expectEqual(@as(usize, 0), pp.diags.items.len);
     try std.testing.expect(std.mem.endsWith(u8, o.text, "w=16;"));
-    // 第二次 include 被 guard 挡住：只出现一次 "local"
+    // The second include is blocked by the guard: "local" appears only once.
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, o.text, "local"));
     try std.testing.expect(pp.checkCoverage());
 
@@ -1128,7 +1128,7 @@ test "recorded directives and source map back to file/line with expansion chain"
     try std.testing.expectEqual(@as(usize, 2), pp.recorded.items.len);
     try std.testing.expectEqualStrings("1ns/1ps", pp.recorded.items[0].args);
     try std.testing.expectEqualStrings("none", pp.recorded.items[1].args);
-    // "bad" 来自两层展开：位置报在 t.sv:5 的调用点，展开链两层
+    // "bad" comes from two levels of expansion: the location is reported at the call site on t.sv:5, and the expansion chain has two levels.
     const off: u32 = @intCast(std.mem.indexOf(u8, o.text, "bad").?);
     const org = o.origin(off);
     try std.testing.expect(org.expansion != 0);
@@ -1157,7 +1157,7 @@ test "translate_off / translate_on pragmas (--no-translate-off keeps the text)" 
     const fs: MemFs = .{ .files = &.{} };
     var pp = Preprocessor.init(arena.allocator(), .{ .honor_translate_off = false }, fs.loader(), &.{});
     const o = try pp.processText("t.sv", "a\n// pragma translate_off\nx = 1;\n`define KEPT 1\n/* synopsys translate_on */\nb");
-    // 被包住的代码保留下来；`define 指令照常被预处理器消费
+    // The wrapped code is kept; the `define directive is still consumed by the preprocessor.
     try std.testing.expect(std.mem.indexOf(u8, o.text, "x = 1;") != null);
     try std.testing.expect(pp.isDefined("KEPT"));
     try std.testing.expect(pp.checkCoverage());

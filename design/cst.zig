@@ -1,19 +1,23 @@
-//! cst.zig — 无损 CST 的内存布局草图 (v0.1)
+//! cst.zig — memory-layout sketch for a lossless CST (v0.1)
 //!
-//! 无损 = 把所有 token（连同前导 trivia）按顺序拼起来，就是（预处理之后的）原文。
-//! 树本身不存 trivia，也不存文本：只存 token 下标。文本永远从 SourceMap/源缓冲取。
+//! Lossless means that concatenating every token, together with its leading trivia, in order
+//! yields the original text (after preprocessing).
+//! The tree itself stores neither trivia nor text: only token indices. Text is always
+//! taken from the SourceMap / source buffer.
 //!
-//! 布局是"数据导向"的扁平数组，而不是一堆小对象指针：
-//!   - 解析器先产出一串"事件"（start_node / token / finish_node），回溯时直接截断事件日志，
-//!     解析成功后再一次性 build 成下面的数组（和 rust-analyzer 的 rowan 思路一样）。
-//!   - 之后的 CST→AST 降级只做只读遍历，数组很缓存友好。
+//! The layout is a data-oriented flat array, rather than a pile of pointers to small objects:
+//!   - The parser first emits a stream of "events" (start_node / token / finish_node). Backtracking
+//!     simply truncates the event log, and once the parse succeeds the events are built into the
+//!     arrays below in one shot (the same idea as rust-analyzer's rowan).
+//!   - The later CST→AST lowering is a read-only walk, and the arrays are cache-friendly.
 
 const std = @import("std");
 const ir = @import("grammar_ir.zig");
 
 pub const FileId = enum(u16) { _ };
 
-/// 源位置（半开区间 [start, end)），字节偏移，指向"预处理后"的 token 流所对应的源文件。
+/// Source position (half-open interval [start, end)), a byte offset into the source file
+/// that corresponds to the post-preprocessing token stream.
 pub const Span = extern struct {
     file: FileId,
     _pad: u16 = 0,
@@ -32,23 +36,23 @@ pub const Trivia = extern struct {
 
 pub const Token = extern struct {
     kind: ir.TokenKind,
-    flags: u16 = 0, // 如 from_macro
-    /// 词义位置（spelling）：在哪个文件的哪段。
+    flags: u16 = 0, // e.g. from_macro
+    /// Spelling location: which file, and which span of it.
     file: FileId,
     _pad: u16 = 0,
     start: u32,
     end: u32,
-    /// 前导 trivia 在 Cst.trivia 中的区间。trivia 归属于"它后面"的那个 token。
+    /// Range of leading trivia in Cst.trivia. Trivia belongs to the token that follows it.
     trivia_start: u32,
     trivia_len: u32,
-    /// 宏展开信息：0 = 不是宏展开产生的；否则是 SourceMap.expansions 的下标
-    /// （记录 `FOO(x) 的调用点，用于报错时打印 "in expansion of macro FOO"）。
+    /// Macro-expansion info: 0 = not produced by macro expansion; otherwise an index into
+    /// SourceMap.expansions (the call site of `FOO(x), used to print "in expansion of macro FOO").
     expansion: u32 = 0,
 };
 
 pub const ChildTag = enum(u1) { node, token };
 
-/// 一个子节点引用：要么是 nodes[index]，要么是 tokens[index]。
+/// A child reference: either nodes[index] or tokens[index].
 pub const Child = packed struct(u32) {
     tag: ChildTag,
     index: u31,
@@ -57,33 +61,33 @@ pub const Child = packed struct(u32) {
 pub const Node = extern struct {
     kind: ir.NodeKind,
     _pad: u16 = 0,
-    /// 子节点在 Cst.children / Cst.child_fields 里的区间（两者平行）。
+    /// Range of this node's children in Cst.children / Cst.child_fields (the two arrays are parallel).
     first_child: u32,
     child_count: u32,
-    /// 该节点覆盖的 token 下标闭区间 [first_token, last_token]（空节点时 first > last）。
+    /// Closed token-index interval [first_token, last_token] covered by this node (first > last when the node is empty).
     first_token: u32,
     last_token: u32,
 };
 
 pub const Diagnostic = struct {
     span: Span,
-    /// "expected X, found Y" 之类；由 farthest-failure 与 label 生成。
+    /// Something like "expected X, found Y", produced from the farthest failure and the label.
     message: []const u8,
 };
 
 pub const Cst = struct {
     tokens: []const Token,
     trivia: []const Trivia,
-    nodes: []const Node, // 根节点放在最后（后序）：解析器天然按这个顺序结束节点
+    nodes: []const Node, // the root is placed last (postorder): the parser naturally finishes nodes in this order
     children: []const Child,
-    child_fields: []const ir.FieldId, // 与 children 平行；none = 没有字段名
+    child_fields: []const ir.FieldId, // parallel to children; none = no field name
     diagnostics: []const Diagnostic,
 
     pub fn root(self: *const Cst) u32 {
         return @intCast(self.nodes.len - 1);
     }
 
-    /// 按字段名取子节点（线性扫描；子节点数很少，够用）。
+    /// Fetch a child by field name (a linear scan; nodes have few children, so this is enough).
     pub fn childByField(self: *const Cst, n: u32, f: ir.FieldId) ?Child {
         const node = self.nodes[n];
         const cs = self.children[node.first_child..][0..node.child_count];
@@ -92,8 +96,8 @@ pub const Cst = struct {
         return null;
     }
 
-    /// 无损还原：把 [first_token..last_token] 的（前导 trivia + token 文本）按序写出。
-    /// sources[file] 是该文件的字节内容。
+    /// Lossless reconstruction: write (leading trivia + token text) for [first_token..last_token], in order.
+    /// sources[file] is that file's bytes.
     pub fn writeText(self: *const Cst, n: u32, sources: []const []const u8, w: *std.Io.Writer) !void {
         const node = self.nodes[n];
         var i = node.first_token;
@@ -108,8 +112,8 @@ pub const Cst = struct {
 };
 
 comptime {
-    // 内存预算：Token 28 字节，Node 20 字节，Child 4 字节。
-    // 1M 个 token 的文件 ≈ 28MB(tokens) + 若干 MB(nodes/children)。
+    // Memory budget: Token is 28 bytes, Node 20 bytes, Child 4 bytes.
+    // A file of 1M tokens ≈ 28MB (tokens) + a few MB (nodes/children).
     std.debug.assert(@sizeOf(Token) == 28);
     std.debug.assert(@sizeOf(Node) == 20);
     std.debug.assert(@sizeOf(Child) == 4);
@@ -121,11 +125,11 @@ test "lossless round trip: trivia + tokens reproduce the source" {
     const f: FileId = @fromBackingInt(@intCast(0));
     const k1: ir.TokenKind = @fromBackingInt(@intCast(1));
     const tv = [_]Trivia{
-        .{ .kind = .whitespace, .start = 4, .end = 6 }, // a 之前的 "  "
-        .{ .kind = .whitespace, .start = 8, .end = 9 }, // 第二个 wire 之前：" "
+        .{ .kind = .whitespace, .start = 4, .end = 6 }, // "  " before a
+        .{ .kind = .whitespace, .start = 8, .end = 9 }, // " " before the second wire
         .{ .kind = .line_comment, .start = 9, .end = 13 }, //                 "// c"
         .{ .kind = .whitespace, .start = 13, .end = 14 }, //                "\n"
-        .{ .kind = .whitespace, .start = 18, .end = 19 }, // b 之前的 " "
+        .{ .kind = .whitespace, .start = 18, .end = 19 }, // " " before b
     };
     const toks = [_]Token{
         .{ .kind = k1, .file = f, .start = 0, .end = 4, .trivia_start = 0, .trivia_len = 0 },

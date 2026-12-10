@@ -1,24 +1,24 @@
-//! engine.zig — Grammar IR 解释器：PEG + Pratt。
+//! engine.zig — Grammar IR interpreter: PEG + Pratt.
 //!
-//! 每种 ir.Expr 的求值规则都集中在 `eval` 的一个 switch 里，便于对照设计文档：
+//! Every ir.Expr evaluation rule lives in one switch inside `eval`, so it stays easy to check against the design doc:
 //!
-//!   结果三态   ok / fail / fail_cut（"在 cut 之后失败"，会让最内层的 `/` 不再试后面的分支）
-//!   硬错误     expect(e, msg) 失败时抛出 error.SyntaxError，只有 @recover 规则能接住
-//!   报错       记录"最远失败位置"和那里期望过的东西；@label 把一串 token 换成人话
-//!   记忆化     @memo 规则按 (规则, 位置) 缓存结果和它产生的事件
-//!   错误恢复   @recover 规则在"有进展后失败"或硬错误时：记诊断、跳到同步 token、产出 Error 节点
+//!   three results   ok / fail / fail_cut ("failed after a cut", so the innermost `/` does not try later branches)
+//!   hard error      expect(e, msg) throws error.SyntaxError on failure; only an @recover rule can catch it
+//!   diagnostics     record the farthest failure and what was expected there; @label turns a run of tokens into plain language
+//!   memoization     an @memo rule caches its result and the events it produced, keyed by (rule, position)
+//!   error recovery  an @recover rule, on "failed after making progress" or a hard error: record a diagnostic, skip to a sync token, and emit an Error node
 //!
-//! 输出是事件日志（见 cst.zig），回溯 = 截断日志。
+//! The output is an event log (see cst.zig); backtracking truncates the log.
 //!
-//! 两种后端，同一份求值代码：
-//!   * 解释器   `parseTokens(a, &g, ...)`：g 是运行时的 Grammar（gramc 现编译的），
-//!              每一步都 `switch (g.exprs[e])` 查表分派。改 .gram 不用重新编译。
-//!   * 生成器   `Generated(&G).parseTokens(a, ...)`：G 是 comptime 已知的 Grammar
-//!              （build.zig 用 gramc --emit-zig 生成的数据文件）。每个表达式、每条规则
-//!              都被实例化成一个专门的函数，switch / 循环 / 字段号 / token 号全部在编译期确定。
-//!   两者共用下面的 `ParserT(G)`：G == null 是解释器，否则是生成器。求值逻辑只写一遍
-//!   （inline 函数 evalBody / ruleBody / prattBody），所以两者产生的事件、CST、诊断逐字节相同，
-//!   tests 里的差分测试会在整个语料上验证这一点。
+//! Two backends, one evaluation implementation:
+//!   * Interpreter  `parseTokens(a, &g, ...)`: g is a runtime Grammar (just compiled by gramc).
+//!                  Each step dispatches with `switch (g.exprs[e])`. Editing a .gram does not require a rebuild.
+//!   * Generator    `Generated(&G).parseTokens(a, ...)`: G is a comptime-known Grammar
+//!                  (the data file build.zig produces with gramc --emit-zig). Every expression and every rule
+//!                  is instantiated as its own function; switches, loops, field ids, and token ids are all fixed at compile time.
+//!   Both share `ParserT(G)` below: G == null is the interpreter, otherwise the generator. The evaluation logic is written once
+//!   (the inline functions evalBody / ruleBody / prattBody), so the two produce identical events, CSTs, and diagnostics, byte for byte.
+//!   The differential tests check that across the whole corpus.
 
 const std = @import("std");
 const ir = @import("ir.zig");
@@ -28,14 +28,14 @@ const hooks_mod = @import("hooks.zig");
 const Event = cst_mod.Event;
 
 pub const Diagnostic = struct {
-    /// 字节偏移（出错 token 的起点）
+    /// Byte offset (start of the offending token).
     offset: u32,
     message: []const u8,
 };
 
 pub const ParseResult = struct {
     lex: lexer.LexResult,
-    /// 解析失败且无法恢复时为 null
+    /// null when parsing fails and cannot recover
     cst: ?cst_mod.Cst,
     diagnostics: []const Diagnostic,
     stats: Stats,
@@ -47,7 +47,7 @@ pub const Options = struct {
     hooks: hooks_mod.Hooks = .none,
 };
 
-/// 词法 + 解析 + 建树，一步完成。
+/// Lex, parse, and build the tree in one step.
 pub fn parse(a: std.mem.Allocator, g: *const ir.Grammar, src: []const u8, opts: Options) !ParseResult {
     const lx = try lexer.lex(a, g, src);
     return parseTokens(a, g, src, lx, opts);
@@ -57,7 +57,7 @@ pub fn parseTokens(a: std.mem.Allocator, g: *const ir.Grammar, src: []const u8, 
     return drive(ParserT(null), a, g, src, lx, opts);
 }
 
-/// comptime 生成的解析器：G 必须是 comptime 已知的 Grammar（见 build.zig 里的 gramc --emit-zig 步骤）。
+/// Comptime-generated parser: G must be a comptime-known Grammar (see the gramc --emit-zig step in build.zig).
 pub fn Generated(comptime G: *const ir.Grammar) type {
     return struct {
         const Self = @This();
@@ -74,7 +74,7 @@ pub fn Generated(comptime G: *const ir.Grammar) type {
 
 fn drive(comptime P: type, a: std.mem.Allocator, g: *const ir.Grammar, src: []const u8, lx: lexer.LexResult, opts: Options) !ParseResult {
     var p: P = .{ .a = a, .g = g, .src = src, .toks = lx.tokens, .hooks = opts.hooks };
-    // 词法错误先报出来
+    // Report lexer errors first.
     for (lx.tokens) |t| if (t.kind == ir.tok_lex_error)
         try p.diags.append(a, .{ .offset = t.start, .message = try std.fmt.allocPrint(a, "invalid character '{s}'", .{src[t.start..t.end]}) });
 
@@ -100,7 +100,7 @@ const Expected = union(enum) { token: ir.TokenKind, label: []const u8 };
 
 const MemoEntry = struct { ok: bool, end: u32, ev_start: u32, ev_len: u32 };
 
-/// 解析器状态 + 求值逻辑。G == null：解释器；G != null：comptime 生成的解析器。
+/// Parser state and evaluation logic. G == null: interpreter; G != null: comptime-generated parser.
 fn ParserT(comptime G_: ?*const ir.Grammar) type {
     return struct {
         const Parser = @This();
@@ -119,27 +119,28 @@ fn ParserT(comptime G_: ?*const ir.Grammar) type {
         memo: std.AutoHashMapUnmanaged(u64, MemoEntry) = .empty,
         memo_events: std.ArrayList(Event) = .empty,
 
-        /// 最远失败位置 + 那里期望过的东西
+        /// Farthest failure position, plus what was expected there.
         far: u32 = 0,
         expected: std.ArrayList(Expected) = .empty,
-        /// >0 时处于 &e / !e 内部：不记录期望、expect 不抛硬错误
+        /// >0 while inside &e / !e: do not record expectations, and expect does not throw a hard error
         pred_depth: u32 = 0,
 
         diags: std.ArrayList(Diagnostic) = .empty,
-        /// 正在向上传播的硬错误
+        /// Hard error currently propagating upward.
         pending: ?Diagnostic = null,
         stats: Stats = .{},
 
-        /// 文法：生成模式下是 comptime 常量（所以 g.exprs[e] 等都在编译期求值）。
+        /// The grammar: a comptime constant in generated mode (so g.exprs[e] and the rest are evaluated at compile time).
         inline fn gram(p: *const Parser) *const ir.Grammar {
             if (G) |cg| return cg;
             return p.g;
         }
 
-        // ───────── 分派：解释器 = 运行时函数；生成器 = 每个 id 一个 comptime 实例 ─────────
+        // ───────── Dispatch: interpreter = runtime functions; generator = one comptime instance per id ─────────
         //
-        // 这三个 inline 函数（evalE / rule / pratt）是两种后端唯一的区别。生成模式下调用方传入的 id 一定是 comptime 已知的
-        // （来自 comptime 文法数据），inline 函数会把这种"已知性"传下去，于是 evalCt(p, e) 能按 e 实例化。
+        // These three inline functions (evalE / rule / pratt) are the only difference between the two backends. In generated mode the id
+        // the caller passes is always comptime-known (it comes from the comptime grammar data). The inline functions pass that
+        // known-ness along, so evalCt(p, e) can be instantiated per e.
 
         inline fn evalE(p: *Parser, e: ir.ExprId) PErr!R {
             if (gen) return p.evalCt(e);
@@ -173,7 +174,7 @@ fn ParserT(comptime G_: ?*const ir.Grammar) type {
             return p.prattBody(pid, min_bp);
         }
 
-        // ───────── 小工具 ─────────
+        // ───────── Helpers ─────────
 
         fn cur(p: *const Parser) lexer.Token {
             return p.toks[p.pos];
@@ -190,7 +191,7 @@ fn ParserT(comptime G_: ?*const ir.Grammar) type {
             }
             if (p.pos == p.far) try p.expected.append(p.a, ex);
         }
-        /// 给 [start, end) 里"顶层"（深度 0）且尚无字段名的事件打上字段名。
+        /// Stamp a field name onto top-level (depth 0) events in [start, end) that do not already have one.
         fn setField(p: *Parser, start: usize, end: usize, f: ir.FieldId) void {
             var depth: u32 = 0;
             for (p.events.items[start..end]) |*ev| switch (ev.tag) {
@@ -204,7 +205,7 @@ fn ParserT(comptime G_: ?*const ir.Grammar) type {
                 },
             };
         }
-        /// 把 [start, 末尾) 的事件包进一个新节点（Pratt 用：先解析了左操作数，才知道要包起来）。
+        /// Wrap the events in [start, end) in a new node (Pratt: the left operand is parsed before we know what to wrap it in).
         fn wrap(p: *Parser, start: usize, kind: ir.NodeKind) !void {
             try p.events.insert(p.a, start, .{ .tag = .open, .value = kind });
             try p.events.append(p.a, .{ .tag = .close });
@@ -218,7 +219,7 @@ fn ParserT(comptime G_: ?*const ir.Grammar) type {
             if (t.kind == ir.tok_lex_error) return std.fmt.allocPrint(p.a, "invalid character '{s}'", .{text});
             return std.fmt.allocPrint(p.a, "{s} '{s}'", .{ name, text });
         }
-        /// "A, B or C"（去重，label 排在前面，最多 8 项）
+        /// "A, B or C" (deduped, labels first, at most 8 items)
         fn expectedList(p: *Parser) ![]const u8 {
             var seen: std.ArrayList([]const u8) = .empty;
             for ([_]bool{ true, false }) |labels_first| for (p.expected.items) |ex| {
@@ -249,7 +250,7 @@ fn ParserT(comptime G_: ?*const ir.Grammar) type {
             return .{ .offset = t.start, .message = msg };
         }
 
-        // ───────── 规则 ─────────
+        // ───────── Rules ─────────
 
         inline fn ruleBody(p: *Parser, rid: ir.RuleId) PErr!R {
             const g = p.gram();
@@ -283,12 +284,12 @@ fn ParserT(comptime G_: ?*const ir.Grammar) type {
                 if (r.node_kind != null) try p.events.append(p.a, .{ .tag = .close });
             } else {
                 p.restore(sp, se);
-                // @label：规则在起点就失败 → 把它内部记录的期望换成规则的名字
+                // @label: the rule failed at its start → replace the expectations recorded inside it with the rule's name
                 if (r.label) |lbl| if (p.pred_depth == 0 and p.far == sp) {
                     if (far_before == sp) p.expected.shrinkRetainingCapacity(exp_before) else p.expected.clearRetainingCapacity();
                     try p.expected.append(p.a, .{ .label = lbl });
                 };
-                // @recover：有进展之后才失败 → 这是一处真正的语法错误，而不是"这里本来就不是它"
+                // @recover: failed only after making progress → a real syntax error, rather than "this was never that construct"
                 if (r.recover.len > 0 and p.pred_depth == 0 and p.far > sp and p.far > far_before)
                     return p.recover(r, sp, se);
             }
@@ -300,11 +301,11 @@ fn ParserT(comptime G_: ?*const ir.Grammar) type {
             return if (res == .ok) .ok else .fail;
         }
 
-        /// 错误恢复：记一条诊断；从规则起点跳过 token，直到同步 token；跳过的部分包成 Error 节点。
-        ///   - recover 列表的第一个 token 是"终结符"，会被吃进 Error 节点（例如 ';'）；
-        ///   - 其余 token 只是"停在它前面"（例如 'endmodule'）；
-        ///   - 括号（options.brackets）内部的同步 token 不算；遇到不配对的右括号也停；
-        ///   - 如果第一个被跳过的 token 就是左括号，则在与它配对的右括号之后停（整块 begin…end 视为一个单位）。
+        /// Error recovery: record one diagnostic; from the rule start, skip tokens until a sync token; wrap the skipped span in an Error node.
+        ///   - the first token in the recover list is a terminator and is consumed into the Error node (for example ';');
+        ///   - the rest only mean "stop in front of it" (for example 'endmodule');
+        ///   - a sync token inside brackets (options.brackets) does not count; an unmatched closing bracket also stops;
+        ///   - if the first skipped token is an opening bracket, stop after its matching close (a whole begin…end is one unit).
         fn recover(p: *Parser, r: *const ir.Rule, sp: u32, se: usize) PErr!R {
             const d = p.pending orelse try p.farthestDiag();
             p.pending = null;
@@ -325,11 +326,11 @@ fn ParserT(comptime G_: ?*const ir.Grammar) type {
                             consumed += 1;
                             break;
                         }
-                        // "停在它前面"的 token 出现在第一个位置时不能停（否则什么都没跳过）
+                        // A "stop in front of it" token in the first position cannot stop us (otherwise nothing would be skipped).
                         if (consumed > 0) break;
                     }
                 }
-                // 同一个 token 可能是多对括号的关闭符（')' 同时关闭 '(' 和 "'("），只算一次
+                // The same token can close several bracket pairs (')' closes both '(' and "'("); count it once.
                 var is_open = false;
                 var is_close = false;
                 for (p.g.brackets) |br| {
@@ -337,7 +338,7 @@ fn ParserT(comptime G_: ?*const ir.Grammar) type {
                     if (k == br[1]) is_close = true;
                 }
                 if (is_close) depth -= 1;
-                if (depth < 0) break; // 不配对的右括号：属于外层结构
+                if (depth < 0) break; // Unmatched closing bracket: it belongs to an outer construct.
                 if (is_open) {
                     depth += 1;
                     if (consumed == 0) first_opened = true;
@@ -348,7 +349,7 @@ fn ParserT(comptime G_: ?*const ir.Grammar) type {
                 if (first_opened and depth == 0) break;
             }
             try p.events.append(p.a, .{ .tag = .close });
-            // 清空最远失败信息，让后面的错误独立报告
+            // Clear the farthest-failure info so later errors are reported on their own.
             p.far = p.pos;
             p.expected.clearRetainingCapacity();
             if (consumed == 0) {
@@ -358,9 +359,9 @@ fn ParserT(comptime G_: ?*const ir.Grammar) type {
             return .ok;
         }
 
-        // ───────── 表达式求值 ─────────
+        // ───────── Expression evaluation ─────────
 
-        /// seq 的一步：null = 继续；否则 = 整个 seq 的结果（已回溯）。
+        /// One step of a seq: null = continue; otherwise = the result of the whole seq (already backtracked).
         inline fn seqStep(p: *Parser, x: ir.ExprId, cut: *bool, sp: u32, se: usize) PErr!?R {
             if (p.gram().exprs[x] == .cut) {
                 cut.* = true;
@@ -374,11 +375,11 @@ fn ParserT(comptime G_: ?*const ir.Grammar) type {
             return null;
         }
 
-        /// choice 的一个分支：null = 试下一个；否则 = 整个 choice 的结果。
+        /// One branch of a choice: null = try the next; otherwise = the result of the whole choice.
         inline fn choiceStep(p: *Parser, x: ir.ExprId) PErr!?R {
             return switch (try p.evalE(x)) {
                 .ok => .ok,
-                .fail_cut => .fail, // 已提交到这个分支：不再试后面的
+                .fail_cut => .fail, // Committed to this branch: do not try later ones.
                 .fail => null,
             };
         }
@@ -429,7 +430,7 @@ fn ParserT(comptime G_: ?*const ir.Grammar) type {
                     while (true) {
                         const before = p.pos;
                         const r = try p.evalE(x);
-                        if (r == .fail_cut) return .fail_cut; // cut 之后失败：整个重复失败，而不是悄悄结束
+                        if (r == .fail_cut) return .fail_cut; // Failure after a cut: the whole repetition fails, instead of ending quietly.
                         if (r == .fail or p.pos == before) break;
                     }
                     return .ok;
@@ -492,9 +493,9 @@ fn ParserT(comptime G_: ?*const ir.Grammar) type {
             }
         }
 
-        /// expect(e, msg) 失败：生成硬错误的诊断（放进 pending，由 @recover 规则或顶层取走）。
+        /// expect(e, msg) failed: build the hard-error diagnostic (stored in pending, taken by an @recover rule or the top level).
         fn expectFailed(p: *Parser, message: []const u8) PErr!void {
-            // 如果更远处已经失败过，那里的信息更准确（例如 `a + ;` 缺的是表达式而不是 ';'）
+            // If something already failed farther ahead, that information is more accurate (for example `a + ;` is missing an expression, not ';').
             if (p.far > p.pos) {
                 p.pending = try p.farthestDiag();
                 return;
@@ -506,7 +507,7 @@ fn ParserT(comptime G_: ?*const ir.Grammar) type {
             const t = p.cur();
             const found = try p.tokenDesc(t);
             const list = if (p.expected.items.len > 0) try p.expectedList() else "";
-            // "expected module item: expected module item, found …" 这种重复就省掉后半
+            // Drop the second half of a repetition such as "expected module item: expected module item, found …".
             const redundant = std.mem.eql(u8, list, message) or
                 (std.mem.startsWith(u8, message, "expected ") and std.mem.eql(u8, list, message["expected ".len..]));
             const msg = if (p.expected.items.len > 0 and !redundant)
@@ -519,15 +520,15 @@ fn ParserT(comptime G_: ?*const ir.Grammar) type {
         // ───────── Pratt ─────────
         //
         //   parse(min_bp):
-        //     lhs = 前缀运算符 ? Prefix(op, parse(prefix_bp)) : 原子
-        //     循环：找一个 left_bp >= min_bp 的中缀/后缀运算符；找不到就结束
-        //           中缀：lhs = Infix(lhs, op, parse(right_bp))；后缀：lhs = Postfix(lhs, op)
+        //     lhs = prefix operator ? Prefix(op, parse(prefix_bp)) : atom
+        //     loop: find an infix/postfix operator with left_bp >= min_bp; stop if none
+        //           infix: lhs = Infix(lhs, op, parse(right_bp)); postfix: lhs = Postfix(lhs, op)
         //
-        // 运算符的"模式"是任意 PEG 表达式（例如 `'?' mid:expr ':'`），所以三元、inside {…}、[…] 都是普通条目。
+        // An operator's pattern is an arbitrary PEG expression (for example `'?' mid:expr ':'`), so ternary, inside {…}, and […] are ordinary entries.
 
         const PrefixStep = enum { next, applied, failed };
 
-        /// 试一个前缀条目。
+        /// Try one prefix entry.
         inline fn prefixStep(p: *Parser, pid: ir.PrattId, en: ir.OpEntry, sp: u32, se: usize) PErr!PrefixStep {
             if (en.form != .prefix) return .next;
             const g = p.gram();
@@ -549,7 +550,7 @@ fn ParserT(comptime G_: ?*const ir.Grammar) type {
 
         const LoopStep = enum { next, applied, stop };
 
-        /// 试一个中缀/后缀条目。
+        /// Try one infix/postfix entry.
         inline fn loopStep(p: *Parser, pid: ir.PrattId, en: ir.OpEntry, min_bp: u32, se: usize) PErr!LoopStep {
             if (en.form == .prefix) return .next;
             const g = p.gram();
@@ -567,7 +568,7 @@ fn ParserT(comptime G_: ?*const ir.Grammar) type {
             if (en.form == .infix) {
                 const rs = p.events.items.len;
                 if (try p.pratt(pid, bp.right) != .ok) {
-                    // 右操作数缺失：撤销这个运算符，表达式到此为止（外层会在这里报错）
+                    // Missing right operand: undo this operator and end the expression here (the outer layer reports the error).
                     p.restore(opp, ops);
                     return .stop;
                 }
@@ -586,7 +587,7 @@ fn ParserT(comptime G_: ?*const ir.Grammar) type {
             const sp = p.pos;
             const se = p.events.items.len;
 
-            // 1. 前缀运算符或原子
+            // 1. Prefix operator or atom
             const far_before = p.far;
             const exp_before = p.expected.items.len;
             var have_lhs = false;
@@ -612,7 +613,7 @@ fn ParserT(comptime G_: ?*const ir.Grammar) type {
             if (!have_lhs) {
                 if (try p.evalE(pt.operand) != .ok) {
                     p.restore(sp, se);
-                    // 和规则的 @label 一样：在起点就失败 → 报 "expected expression"，而不是一长串前缀运算符
+                    // Same as a rule's @label: failed at the start → report "expected expression", not a long list of prefix operators.
                     if (pt.label) |lbl| if (p.pred_depth == 0 and p.far == sp) {
                         if (far_before == sp) p.expected.shrinkRetainingCapacity(exp_before) else p.expected.clearRetainingCapacity();
                         try p.expected.append(p.a, .{ .label = lbl });
@@ -621,7 +622,7 @@ fn ParserT(comptime G_: ?*const ir.Grammar) type {
                 }
             }
 
-            // 2. 中缀/后缀循环：每一轮从头找第一个能用的运算符
+            // 2. Infix/postfix loop: each round scans from the start for the first operator that applies.
             outer: while (true) {
                 if (gen) {
                     inline for (comptime pt.entries) |en| switch (try p.loopStep(pid, en, min_bp, se)) {

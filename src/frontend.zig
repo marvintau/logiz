@@ -1,5 +1,5 @@
-//! frontend.zig — 把各层串起来：预处理 → 词法 → （可选钩子预扫描）→ 解析 → CST，
-//! 并负责把诊断映射回原始文件位置（含宏展开链）。CLI、语料测试、基准都走这里。
+//! frontend.zig — Wires the layers together: preprocess → lex → (optional hook prescan) → parse → CST,
+//! and maps diagnostics back to original file locations (including the macro-expansion chain). The CLI, corpus tests, and benchmarks all go through here.
 
 const std = @import("std");
 const ir = @import("ir.zig");
@@ -8,7 +8,7 @@ const engine = @import("engine.zig");
 const preproc = @import("preproc.zig");
 const sv_hooks = @import("sv_hooks.zig");
 
-/// 真实文件系统的 Loader（需要 std.Io）。
+/// Loader for the real filesystem (needs std.Io).
 pub const FsLoader = struct {
     io: std.Io,
     fn read(ctx: ?*anyopaque, a: std.mem.Allocator, path: []const u8) ?[]const u8 {
@@ -21,7 +21,7 @@ pub const FsLoader = struct {
 };
 
 pub const Options = struct {
-    /// 启用 SV typedef 预扫描（is_type_name 钩子）
+    /// Enable the SV typedef prescan (the is_type_name hook)
     sv_type_prescan: bool = false,
 };
 
@@ -30,7 +30,7 @@ pub const Unit = struct {
     text: preproc.Output,
     result: engine.ParseResult,
 
-    /// 每个 token 的来源（文件 id、文件内偏移、最内层宏展开）。下标与 result.lex.tokens 一致。
+    /// Origin of each token (file id, offset within the file, innermost macro expansion). Indices match result.lex.tokens.
     pub fn tokenOrigins(u: Unit, a: std.mem.Allocator) ![]preproc.Origin {
         const toks = u.result.lex.tokens;
         const out = try a.alloc(preproc.Origin, toks.len);
@@ -38,14 +38,14 @@ pub const Unit = struct {
         return out;
     }
 
-    /// 解析无损：CST 文本 == 预处理输出，且预处理记录完整覆盖了每个原始文件。
+    /// Lossless parse: CST text == preprocessor output, and the preprocessor record fully covers every original file.
     pub fn roundTrip(u: Unit, a: std.mem.Allocator) !bool {
         const c = u.result.cst orelse return false;
         return (try c.roundTrip(a)) and u.pp.checkCoverage();
     }
 };
 
-/// 预处理并解析一个顶层文件。预处理器 pp 可以跨文件复用（宏在编译单元内共享）。
+/// Preprocess and parse a top-level file. The preprocessor pp can be reused across files (macros are shared within a compilation unit).
 pub fn parseFile(a: std.mem.Allocator, g: *const ir.Grammar, pp: *preproc.Preprocessor, path: []const u8, opts: Options) !?Unit {
     const out = (try pp.processFile(path)) orelse return null;
     return try parseOutput(a, g, pp, out, opts);
@@ -63,7 +63,7 @@ pub fn parseOutput(a: std.mem.Allocator, g: *const ir.Grammar, pp: *preproc.Prep
     return .{ .pp = pp, .text = out, .result = res };
 }
 
-/// 打印一条诊断："file:line:col: error: msg"、原始行与插入符、宏展开链。
+/// Print one diagnostic: "file:line:col: error: msg", the source line with a caret, and the macro-expansion chain.
 pub fn writeDiag(w: *std.Io.Writer, pp: *const preproc.Preprocessor, at: preproc.TextRef, message: []const u8) !void {
     try pp.writeLocation(w, at);
     try w.print(": error: {s}\n", .{message});
@@ -76,7 +76,7 @@ pub fn writeDiag(w: *std.Io.Writer, pp: *const preproc.Preprocessor, at: preproc
     }
 }
 
-/// 打印一个编译单元的全部诊断（预处理诊断由调用方单独打印 pp.diags）。
+/// Print every diagnostic for a compilation unit (preprocessor diagnostics are printed separately by the caller via pp.diags).
 pub fn writeParseDiags(w: *std.Io.Writer, u: Unit) !void {
     for (u.result.diagnostics) |d| try writeDiag(w, u.pp, u.text.locate(d.offset), d.message);
 }
@@ -91,10 +91,10 @@ pub fn printCaret(w: *std.Io.Writer, src: []const u8, off: u32, col: u32) !void 
     try w.writeAll("^\n");
 }
 
-// ───────────────────────── 差分比较 ─────────────────────────
+// ───────────────────────── Differential comparison ─────────────────────────
 
-/// 比较两个解析结果，返回第一处差异的描述（null = 完全相同）。
-/// 用于解释器 vs 生成的解析器的差分测试：token 流、诊断、CST 节点/子节点/字段、统计都要相同。
+/// Compare two parse results and return a description of the first difference (null = identical).
+/// Used by interpreter-vs-generated-parser differential tests: the token stream, diagnostics, CST nodes/children/fields, and statistics must all match.
 pub fn diffResults(a: std.mem.Allocator, x: engine.ParseResult, y: engine.ParseResult) !?[]const u8 {
     if (x.lex.tokens.len != y.lex.tokens.len) return "token count differs";
     for (x.lex.tokens, y.lex.tokens, 0..) |t, u, i| if (!std.meta.eql(t, u))

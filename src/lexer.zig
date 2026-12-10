@@ -1,17 +1,17 @@
-//! lexer.zig — 表驱动的词法器：在 ir.LexTables（DFA）上做最长匹配。
+//! lexer.zig — Table-driven lexer: longest match over ir.LexTables (a DFA).
 //!
-//! 无损：每个被 skip 的片段（空白、注释）记成一条 Trivia，挂在它后面那个 token 上；
-//! 文件末尾的 trivia 挂在 EOF token 上。所以 trivia + token 按顺序拼接 == 原文。
+//! Lossless: every skipped span (whitespace, comments) is recorded as one Trivia and attached to the token that follows it;
+//! trivia at end of file is attached to the EOF token. Concatenating trivia and tokens in order therefore equals the original source.
 
 const std = @import("std");
 const ir = @import("ir.zig");
 
 pub const Token = struct {
     kind: ir.TokenKind,
-    /// 字节区间 [start, end)
+    /// Byte range [start, end)
     start: u32,
     end: u32,
-    /// 前导 trivia 在 LexResult.trivia 里的区间
+    /// Range of leading trivia inside LexResult.trivia
     trivia_start: u32,
     trivia_len: u32,
 };
@@ -21,7 +21,7 @@ pub const Trivia = struct { kind: ir.TokenKind, start: u32, end: u32 };
 pub const LexResult = struct {
     tokens: []const Token,
     trivia: []const Trivia,
-    /// 无法识别的字节个数（每个都会变成一个 kind = tok_lex_error 的 token）
+    /// Number of unrecognized bytes (each becomes a token with kind = tok_lex_error)
     n_errors: u32,
 };
 
@@ -34,7 +34,7 @@ pub fn lex(a: std.mem.Allocator, g: *const ir.Grammar, src: []const u8) !LexResu
 
     var pos: usize = 0;
     while (pos < src.len) {
-        // 最长匹配
+        // Longest match
         var state: u32 = 0;
         var i = pos;
         var last_end: ?usize = null;
@@ -55,7 +55,7 @@ pub fn lex(a: std.mem.Allocator, g: *const ir.Grammar, src: []const u8) !LexResu
             kind = last_kind;
             end = e;
         } else {
-            // 无法识别：吃掉一个 UTF-8 字符，产出错误 token（解析器会在这里报错）
+            // Unrecognized: consume one UTF-8 character and emit an error token (the parser reports an error here)
             kind = ir.tok_lex_error;
             const n = std.unicode.utf8ByteSequenceLength(src[pos]) catch 1;
             end = @min(src.len, pos + n);
@@ -91,7 +91,7 @@ pub fn lex(a: std.mem.Allocator, g: *const ir.Grammar, src: []const u8) !LexResu
     return .{ .tokens = tokens.items, .trivia = trivia.items, .n_errors = n_errors };
 }
 
-/// 字节偏移 → 1 起算的 (行, 列)。
+/// Byte offset → 1-based (line, column).
 pub fn lineCol(src: []const u8, off: u32) struct { line: u32, col: u32 } {
     var line: u32 = 1;
     var col: u32 = 1;

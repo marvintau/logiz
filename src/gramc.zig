@@ -1,11 +1,11 @@
-//! gramc.zig — 文法编译器：把 .gram 文件编译成 Grammar IR。
+//! gramc.zig — Grammar compiler: compile a .gram file into Grammar IR.
 //!
-//!   .gram 文本 ──(1) DSL 解析──▶ DSL AST ──(2) 降级/展开宏──▶ ir.Grammar
-//!                                             └─(3) 词法段 ──lexgen──▶ DFA
-//!                                             └─(4) 静态检查：左递归、空循环
+//!   .gram text ──(1) DSL parse──▶ DSL AST ──(2) lower / expand macros──▶ ir.Grammar
+//!                                             └─(3) lexer section ──lexgen──▶ DFA
+//!                                             └─(4) static checks: left recursion, empty loops
 //!
-//! 注意：这里手写的是 *DSL 本身* 的解析器（元文法是固定的），
-//! 不含任何 Verilog 知识。Verilog 的一切都来自 .gram 文件。
+//! Note: what is handwritten here is the parser for the *DSL itself* (the meta-grammar is fixed).
+//! It contains no Verilog knowledge. Everything Verilog comes from the .gram file.
 
 const std = @import("std");
 const ir = @import("ir.zig");
@@ -15,7 +15,7 @@ const CharSet = lexgen.CharSet;
 
 pub const Error = error{ GrammarError, OutOfMemory };
 
-/// gramc 的错误信息（只报第一个错误）。
+/// A gramc error (only the first error is reported).
 pub const Diag = struct {
     line: u32 = 0,
     col: u32 = 0,
@@ -35,7 +35,7 @@ const PExpr = union(enum) {
     not_pred: *const PExpr,
     cut,
     lit: Named, // 'module'  "'("
-    name: Named, // 规则 / 词法 token / 宏参数 / EOF
+    name: Named, // rule / lexer token / macro parameter / EOF
     call: struct { name: Named, args: []const PExpr },
     expect: struct { inner: *const PExpr, msg: []const u8 },
     field: struct { name: []const u8, inner: *const PExpr },
@@ -77,7 +77,7 @@ const Ast = struct {
     rules: std.ArrayList(RuleDef) = .empty,
 };
 
-// ═══════════════════════════ (1) DSL 解析器 ═══════════════════════════
+// ═══════════════════════════ (1) DSL parser ═══════════════════════════
 
 const P = struct {
     a: std.mem.Allocator,
@@ -138,7 +138,7 @@ const P = struct {
         while (p.pos < p.src.len and isId(p.src[p.pos])) p.pos += 1;
         return p.src[s..p.pos];
     }
-    /// 吃一个完整的单词（后面不能紧跟标识符字符）。
+    /// Consume a whole word (an identifier character must not follow it).
     fn eatWord(p: *P, w: []const u8) bool {
         p.ws();
         if (!std.mem.startsWith(u8, p.src[p.pos..], w)) return false;
@@ -152,7 +152,7 @@ const P = struct {
     }
 
     fn escape(p: *P) Error!u8 {
-        // 已经吃掉了反斜杠
+        // The backslash has already been consumed.
         if (p.pos >= p.src.len) return p.fail(p.pos, "unterminated escape", .{});
         const c = p.src[p.pos];
         p.pos += 1;
@@ -171,7 +171,7 @@ const P = struct {
             else => c, // \\ \' \" \] \- \^ ...
         };
     }
-    /// 解析 '...' 或 "..."，返回反转义后的内容。
+    /// Parse '...' or "...", and return the unescaped contents.
     fn quoted(p: *P) Error![]const u8 {
         p.ws();
         const q = p.src[p.pos];
@@ -203,7 +203,7 @@ const P = struct {
         return b;
     }
 
-    // ── 顶层 ──
+    // ── Top level ──
     fn file(p: *P, ast: *Ast) Error!void {
         try p.needWord("grammar");
         ast.name = try p.ident();
@@ -228,11 +228,11 @@ const P = struct {
                     const name = try p.ident();
                     try p.need("(");
                     if (!p.eat(")")) {
-                        _ = try p.ident(); // 参数类型（目前只有 Token）
+                        _ = try p.ident(); // Parameter type (only Token for now).
                         try p.need(")");
                     }
                     try p.need("->");
-                    _ = try p.ident(); // 返回类型（目前只有 bool）
+                    _ = try p.ident(); // Return type (only bool for now).
                     try p.need(";");
                     try ast.hooks.append(p.a, name);
                 }
@@ -244,7 +244,7 @@ const P = struct {
         }
     }
 
-    // ── 词法段 ──
+    // ── Lexer section ──
     fn lexerBlock(p: *P, ast: *Ast) Error!void {
         try p.need("{");
         while (!p.eat("}")) {
@@ -290,7 +290,7 @@ const P = struct {
             if (c == '|' or c == ')' or c == ';' or c == 0) break;
             var atom = try p.reAtom();
             while (true) {
-                // 注意：先把旧值装箱再赋值，避免 `atom = .{ .star = box(atom) }` 的结果位置别名问题
+                // Note: box the old value before assigning, to avoid a result-location alias on `atom = .{ .star = box(atom) }`.
                 if (p.eat("*")) {
                     const b = try p.boxRe(atom);
                     atom = .{ .star = b };
@@ -358,7 +358,7 @@ const P = struct {
         return if (c == '\\') p.escape() else c;
     }
 
-    // ── 语法段 ──
+    // ── Parser section ──
     fn macroDef(p: *P) Error!MacroDef {
         const name = try p.ident();
         try p.need("(");
@@ -387,8 +387,8 @@ const P = struct {
                     try p.need(")");
                 } else if (std.mem.eql(u8, attr, "recover")) {
                     try p.need("(");
-                    // @recover('end'+, ';'+, 'module')：带 + 的同步 token 会被吃进 Error 节点，
-                    // 不带 + 的只是"停在它前面"（留给外层规则）。
+                    // @recover('end'+, ';'+, 'module'): a sync token marked + is consumed into the Error node;
+                    // one without + only means "stop in front of it" (left for an outer rule).
                     var toks: std.ArrayList(Named) = .empty;
                     var consume: std.ArrayList(bool) = .empty;
                     while (true) {
@@ -509,7 +509,7 @@ const P = struct {
     fn suffixed(p: *P) Error!PExpr {
         var e = try p.primary();
         while (true) {
-            // 同上：先装箱，再赋值
+            // Same as above: box first, then assign.
             if (p.eat("*")) {
                 const b = try p.box(e);
                 e = .{ .star = b };
@@ -535,12 +535,12 @@ const P = struct {
         if (isQuote(c)) return .{ .lit = .{ .text = try p.quoted(), .off = off } };
         if (isIdStart(c)) {
             const name = try p.ident();
-            // name:e —— 冒号必须紧贴名字
+            // name:e — the colon must be flush against the name
             if (p.pos < p.src.len and p.src[p.pos] == ':') {
                 p.pos += 1;
                 return .{ .field = .{ .name = name, .inner = try p.box(try p.suffixed()) } };
             }
-            // f(args) —— 括号必须紧贴名字，否则 `x ( ',' x )*` 会被误认成调用
+            // f(args) — the parenthesis must be flush against the name, or `x ( ',' x )*` would be mistaken for a call
             if (p.pos < p.src.len and p.src[p.pos] == '(') {
                 p.pos += 1;
                 if (std.mem.eql(u8, name, "expect")) {
@@ -577,7 +577,7 @@ fn lineCol(src: []const u8, off: u32) [2]u32 {
     return .{ line, col };
 }
 
-// ═══════════════════════════ (2) 降级到 IR ═══════════════════════════
+// ═══════════════════════════ (2) Lowering to IR ═══════════════════════════
 
 const Env = struct {
     names: []const []const u8,
@@ -606,9 +606,9 @@ const L = struct {
     lists: std.ArrayList(ir.ExprId) = .empty,
     pratts: std.ArrayList(ir.Pratt) = .empty,
     token_names: std.ArrayList([]const u8) = .empty,
-    /// 'module' / '(' 这种字面量 → token
+    /// Literals such as 'module' / '(' → token
     lit_map: std.StringHashMapUnmanaged(ir.TokenKind) = .empty,
-    /// Ident / IntLit 这种词法 token 名 → token
+    /// Lexer token names such as Ident / IntLit → token
     tok_map: std.StringHashMapUnmanaged(ir.TokenKind) = .empty,
     rule_map: std.StringHashMapUnmanaged(ir.RuleId) = .empty,
     macro_map: std.StringHashMapUnmanaged(*const MacroDef) = .empty,
@@ -627,7 +627,7 @@ const L = struct {
         return @intCast(l.exprs.items.len - 1);
     }
     fn lowerList(l: *L, items: []const PExpr, env: ?*const Env) Error!ir.Range {
-        // 先递归降级子项（子项会往 lists 里追加自己的段），再一次性追加本段
+        // Lower children first (they append their own spans to lists), then append this span in one go.
         const ids = try l.a.alloc(ir.ExprId, items.len);
         for (items, ids) |it, *id| id.* = try l.lower(it, env);
         const start: u32 = @intCast(l.lists.items.len);
@@ -651,7 +651,7 @@ const L = struct {
             .not_pred => |x| return l.push(.{ .not_pred = try l.lower(x.*, env) }),
             .lit => |n| return l.push(.{ .token = try l.litKind(n) }),
             .name => |n| {
-                // 宏参数优先（在定义它的环境里降级实参）
+                // Macro parameters take priority (lower the actual argument in the environment that defined it).
                 var cur = env;
                 while (cur) |en| : (cur = en.parent) {
                     for (en.names, 0..) |pn, i| if (std.mem.eql(u8, pn, n.text)) return l.lower(en.args[i], en.parent);
@@ -702,7 +702,7 @@ fn camelCase(a: std.mem.Allocator, s: []const u8) ![]const u8 {
     return out.items;
 }
 
-/// 一条规则是否"自己不产生节点"：所有顶层分支都写了 `=> Kind`。
+/// Whether a rule does not produce a node of its own: every top-level alternative is written as `=> Kind`.
 fn allAltsAnnotated(e: PExpr) bool {
     return switch (e) {
         .node => true,
@@ -714,7 +714,7 @@ fn allAltsAnnotated(e: PExpr) bool {
     };
 }
 
-// ═══════════════════════════ 入口 ═══════════════════════════
+// ═══════════════════════════ Entry point ═══════════════════════════
 
 pub fn compile(a: std.mem.Allocator, src: []const u8, diag: *Diag) Error!ir.Grammar {
     var ast: Ast = .{};
@@ -729,7 +729,7 @@ pub fn compile(a: std.mem.Allocator, src: []const u8, diag: *Diag) Error!ir.Gram
     const f_op = try l.fields.get(a, "op");
     const f_operand = try l.fields.get(a, "operand");
 
-    // ── token 种类编号：EOF, <invalid>, 词法规则, 关键字, 标点 ──
+    // ── Token kind numbering: EOF, <invalid>, lexer rules, keywords, punctuation ──
     try l.token_names.append(a, "EOF");
     try l.token_names.append(a, "<invalid>");
     var skip_list: std.ArrayList(bool) = .empty;
@@ -777,14 +777,14 @@ pub fn compile(a: std.mem.Allocator, src: []const u8, diag: *Diag) Error!ir.Gram
 
     // ── (3) DFA ──
     var bad: []const u8 = "";
-    const dfa = lexgen.buildDfa(a, specs.items, &fragments, &bad) catch |e| switch (e) {
+    const dfa = lexgen.buildDFA(a, specs.items, &fragments, &bad) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.UndefinedFragment => return l.fail(0, "lexer: undefined fragment '{s}'", .{bad}),
         error.FragmentTooDeep => return l.fail(0, "lexer: fragment '{s}' is recursive", .{bad}),
         error.EmptyToken => return l.fail(0, "lexer: some token rule can match the empty string", .{}),
     };
 
-    // ── 钩子、宏、规则名 ──
+    // ── Hooks, macros, rule names ──
     for (ast.hooks.items, 0..) |h, i| try l.hook_map.put(a, h, @intCast(i));
     for (ast.macros.items) |*m| try l.macro_map.put(a, m.name, m);
     for (ast.rules.items, 0..) |r, i| {
@@ -793,7 +793,7 @@ pub fn compile(a: std.mem.Allocator, src: []const u8, diag: *Diag) Error!ir.Gram
     }
     if (ast.rules.items.len == 0) return l.fail(0, "grammar has no rules", .{});
 
-    // ── 降级规则体 ──
+    // ── Lower rule bodies ──
     const rules = try a.alloc(ir.Rule, ast.rules.items.len);
     for (ast.rules.items, rules) |rd, *r| {
         var recover = try a.alloc(ir.TokenKind, rd.recover.len);
@@ -822,7 +822,7 @@ pub fn compile(a: std.mem.Allocator, src: []const u8, diag: *Diag) Error!ir.Gram
         }
     }
 
-    // ── 选项 ──
+    // ── Options ──
     var start: ir.RuleId = 0;
     if (ast.options.get("start")) |s| start = l.rule_map.get(s.text) orelse return l.fail(s.off, "start rule '{s}' not defined", .{s.text});
     var memo_mode: ir.Grammar.MemoMode = .annotated;
@@ -858,12 +858,12 @@ pub fn compile(a: std.mem.Allocator, src: []const u8, diag: *Diag) Error!ir.Gram
         .f_operand = f_operand,
     };
 
-    // ── (4) 静态检查 ──
+    // ── (4) Static checks ──
     try check(a, &g, diag);
     return g;
 }
 
-// ═══════════════════════════ (4) 静态检查 ═══════════════════════════
+// ═══════════════════════════ (4) Static checks ═══════════════════════════
 
 const Checker = struct {
     g: *const ir.Grammar,
@@ -890,7 +890,7 @@ const Checker = struct {
         };
     }
 
-    /// 在"同一个输入位置"可能被调用到的规则（左递归的来源）。
+    /// Rules that may be called at the same input position (the source of left recursion).
     fn leftRefs(c: *const Checker, a: std.mem.Allocator, e: ir.ExprId, out: *std.ArrayList(ir.RuleId)) !void {
         switch (c.g.exprs[e]) {
             .rule => |r| try out.append(a, r),
@@ -916,7 +916,7 @@ const Checker = struct {
 fn check(a: std.mem.Allocator, g: *const ir.Grammar, diag: *Diag) Error!void {
     var c: Checker = .{ .g = g, .nullable = try a.alloc(bool, g.rules.len) };
     @memset(c.nullable, false);
-    // 可空性：不动点迭代
+    // Nullability: fixed-point iteration
     var changed = true;
     while (changed) {
         changed = false;
@@ -925,7 +925,7 @@ fn check(a: std.mem.Allocator, g: *const ir.Grammar, diag: *Diag) Error!void {
             changed = true;
         };
     }
-    // 空循环：e* / e+ 的 e 可以匹配空串 → 死循环
+    // Empty loop: the body of e* / e+ can match the empty string → infinite loop
     for (g.exprs) |e| switch (e) {
         .star, .plus => |x| if (c.isNullable(x)) {
             for (g.rules) |r| if (exprContains(g, r.body, x)) {
@@ -935,14 +935,14 @@ fn check(a: std.mem.Allocator, g: *const ir.Grammar, diag: *Diag) Error!void {
         },
         else => {},
     };
-    // 左递归：在"左边位置"调用图里找环
+    // Left recursion: look for a cycle in the left-position call graph
     const edges = try a.alloc([]const ir.RuleId, g.rules.len);
     for (g.rules, edges) |r, *ed| {
         var out: std.ArrayList(ir.RuleId) = .empty;
         try c.leftRefs(a, r.body, &out);
         ed.* = out.items;
     }
-    const color = try a.alloc(u8, g.rules.len); // 0 白 1 灰 2 黑
+    const color = try a.alloc(u8, g.rules.len); // 0 white, 1 gray, 2 black
     @memset(color, 0);
     var path: std.ArrayList(ir.RuleId) = .empty;
     for (0..g.rules.len) |i| if (color[i] == 0) {
@@ -965,7 +965,7 @@ fn dfsCycle(a: std.mem.Allocator, g: *const ir.Grammar, edges: []const []const i
     try path.append(a, r);
     for (edges[r]) |t| {
         if (color[t] == 1) {
-            // 找到环：path 中从 t 开始的那一段
+            // Cycle found: the slice of path that starts at t
             const idx = std.mem.indexOfScalar(ir.RuleId, path.items, t).?;
             var cyc = try a.dupe(ir.RuleId, path.items[idx..]);
             cyc = try a.realloc(cyc, cyc.len + 1);
@@ -994,7 +994,7 @@ fn exprContains(g: *const ir.Grammar, root: ir.ExprId, target: ir.ExprId) bool {
     };
 }
 
-// ═══════════════════════════ 测试 ═══════════════════════════
+// ═══════════════════════════ Tests ═══════════════════════════
 
 test "gramc: minimal grammar compiles" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

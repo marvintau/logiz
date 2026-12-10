@@ -1,11 +1,11 @@
-//! sv_hooks.zig — SystemVerilog 的最小宿主钩子。
+//! sv_hooks.zig — Minimal host hooks for SystemVerilog.
 //!
-//! 只实现一个：is_type_name。做法是在解析前对 token 流做一次便宜的预扫描，
-//! 收集 `typedef ... NAME ;` 与 `parameter type NAME` 里的 NAME。结果是只读集合，钩子因此是纯函数。
-//! 局限：看不到 `import pkg::*` 带进来的类型——那种情况解析成中性节点，交给语义层裁决
-//! （这就是 Marv 选定的"中性 CST + 语义层裁决"策略；钩子只是锦上添花）。
+//! Only one is implemented: is_type_name. Before parsing, the token stream is scanned once, cheaply,
+//! collecting the NAME in `typedef ... NAME ;` and `parameter type NAME`. The result is a read-only set, so the hook is a pure function.
+//! Limitation: types brought in by `import pkg::*` are invisible. Those parse as neutral nodes and are left for the semantic layer to decide
+//! (this is the "neutral CST + semantic-layer decision" strategy Marv chose; the hook is only a nicety on top).
 //!
-//! 注意它只按 token 名（"'typedef'"、"Ident"……）查文法，不硬编码任何 TokenKind 数值。
+//! It looks tokens up in the grammar by name ("'typedef'", "Ident", …) and never hardcodes a TokenKind number.
 
 const std = @import("std");
 const ir = @import("ir.zig");
@@ -28,7 +28,7 @@ pub const TypeNamePrescan = struct {
         var i: usize = 0;
         while (i < toks.len) : (i += 1) {
             if (toks[i].kind == k_typedef) {
-                // typedef <type> NAME [dims] ;  —— 取深度 0 处最后一个 Ident
+                // typedef <type> NAME [dims] ;  —— take the last Ident at depth 0
                 var depth: i32 = 0;
                 var last: ?lexer.Token = null;
                 var j = i + 1;

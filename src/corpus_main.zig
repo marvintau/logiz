@@ -1,16 +1,16 @@
-//! zhdl-corpus：跑 tests/corpus/manifest.txt 里的回归语料。
+//! zhdl-corpus: run the regression corpus in tests/corpus/manifest.txt.
 //!
 //!   zhdl-corpus <grammar.gram> <corpus_dir> [-v | -q | --bench N]
-//!     -v        每个任务都打印第一条诊断
-//!     -q        只打印与预期不符的任务和汇总（zig build test 用）
-//!     --bench N 不做检查，只计时：每个任务的 词法+解析 跑 N 轮，解释器 vs 生成的解析器
+//!     -v        print the first diagnostic for every job
+//!     -q        print only jobs that disagree with the expected result, plus the summary (used by zig build test)
+//!     --bench N do not check, only time: run lex+parse N rounds per job, interpreter vs generated parser
 //!
-//! 差分测试：每个任务都再用 comptime 生成的解析器（sv_parser 模块）跑一遍，要求 token 流、
-//! CST（节点、子节点、字段）、诊断（位置 + 文本）与解释器完全相同；不同就算这个任务失败。
+//! Differential test: every job is also run with the comptime-generated parser (the sv_parser module). The token stream,
+//! CST (nodes, children, fields), and diagnostics (location + text) must match the interpreter exactly; any difference fails the job.
 //!
-//! 每个任务：新建预处理器 → 预处理 → 词法 → 解析 → 往返检查（CST 文本 == 预处理输出，
-//! 且预处理记录完整覆盖每个原始文件），然后与清单里的预期（pass / fail:<tok>）对比。
-//! 任何一个任务与预期不符，退出码为 1（`zig build test` 会因此失败）。
+//! Each job: create a preprocessor → preprocess → lex → parse → round-trip check (CST text == preprocessed output,
+//! and the preprocessor's record covers every original file completely), then compare with the manifest expectation (pass / fail:<tok>).
+//! If any job disagrees with its expectation, the exit code is 1 (`zig build test` fails because of that).
 
 const std = @import("std");
 const zhdl = @import("zhdl");
@@ -19,7 +19,7 @@ const sv_parser = @import("sv_parser");
 pub const Job = struct {
     design: []const u8,
     config: []const u8,
-    /// null = 预期通过；否则 = 预期第一条诊断里含 "found '<tok>'"
+    /// null = expected to pass; otherwise = the first diagnostic is expected to contain "found '<tok>'"
     expect_fail: ?[]const u8,
     file: []const u8,
     incdirs: []const []const u8,
@@ -40,7 +40,7 @@ pub fn parseManifest(a: std.mem.Allocator, dir: []const u8, text: []const u8) ![
         const file = it.next() orelse return error.BadManifest;
         var inc: std.ArrayList([]const u8) = .empty;
         var defs: std.ArrayList([]const u8) = .empty;
-        var tro = true; // 与 CLI 一致：默认打开
+        var tro = true; // Same as the CLI: on by default.
         while (it.next()) |fl| {
             if (std.mem.startsWith(u8, fl, "-I")) {
                 try inc.append(a, try std.fs.path.join(a, &.{ dir, fl[2..] }));
@@ -64,18 +64,18 @@ pub fn parseManifest(a: std.mem.Allocator, dir: []const u8, text: []const u8) ![
 }
 
 pub const Outcome = struct {
-    ok: bool, // 与预期一致
-    parsed_clean: bool, // 无诊断 + 往返一致
+    ok: bool, // Matches the expectation.
+    parsed_clean: bool, // No diagnostics, and the round trip matches.
     first_diag: []const u8,
     bytes: usize,
     tokens: usize,
     nodes: usize,
     unit: ?zhdl.frontend.Unit,
-    /// 生成的解析器与解释器的结果是否完全一致（null = 一致）
+    /// Whether the generated parser and the interpreter agree completely (null = they agree).
     diff: ?[]const u8 = null,
 };
 
-/// 预处理一个任务（不解析）。
+/// Preprocess one job (does not parse).
 pub fn preprocess(a: std.mem.Allocator, loader: zhdl.preproc.Loader, job: Job) !struct { pp: *zhdl.preproc.Preprocessor, out: ?zhdl.preproc.Output } {
     const pp = try a.create(zhdl.preproc.Preprocessor);
     pp.* = zhdl.preproc.Preprocessor.init(a, .{ .honor_translate_off = job.translate_off }, loader, job.incdirs);
@@ -109,14 +109,14 @@ pub fn runJob(a: std.mem.Allocator, g: *const zhdl.ir.Grammar, loader: zhdl.prep
     }
     o.parsed_clean = n_diags == 0 and try u.roundTrip(a);
 
-    // 差分：生成的解析器（自己的词法表 + 自己的解析代码）必须给出完全相同的结果
+    // Differential: the generated parser (its own lexer tables + its own parse code) must produce exactly the same result.
     const lx2 = try zhdl.lexer.lex(a, sv_parser.grammar, out.text);
     const res2 = try sv_parser.Parser.parseTokens(a, out.text, lx2, .{});
     o.diff = try zhdl.frontend.diffResults(a, u.result, res2);
     if (job.expect_fail) |tok| {
         const needle = try std.fmt.allocPrint(a, "found '{s}'", .{tok});
         const first_line = o.first_diag[0 .. std.mem.indexOfScalar(u8, o.first_diag, '\n') orelse o.first_diag.len];
-        // 预期失败：确实失败、原因对得上，而且就算失败也必须是无损的（Error 节点保留原文）
+        // Expected failure: it did fail, for the expected reason, and the failure is still lossless (Error nodes keep the original text).
         o.ok = !o.parsed_clean and std.mem.indexOf(u8, first_line, needle) != null and
             (if (u.result.cst) |c| try c.roundTrip(a) else false);
     } else o.ok = o.parsed_clean;
@@ -160,7 +160,7 @@ pub fn main(init: std.process.Init) !void {
     var n_diff: usize = 0;
     var total_bytes: usize = 0;
     for (jobs) |job| {
-        // 每个任务一个 arena，避免语料越大内存越涨
+        // One arena per job, so memory does not grow with the size of the corpus.
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         const o = try runJob(arena.allocator(), &g, fsl.loader(), job);
@@ -180,17 +180,106 @@ pub fn main(init: std.process.Init) !void {
     }
     try out.print("\ncorpus: {d} jobs, {d} parse clean, {d} fail as expected, {d} unexpected; {d} bytes after preprocessing\n", .{ jobs.len, n_pass, n_ok - n_pass, jobs.len - n_ok, total_bytes });
     try out.print("differential (interpreter vs generated): {d}/{d} identical\n", .{ jobs.len - n_diff, jobs.len });
+
+    // Semantic layer (v1): lower+resolve every Ibex synth-pass compilation unit together.
+    // Missing packages such as ibex_cheriot_pkg are soft diagnostics; other unresolved packages fail the run.
+    const sem_ok = try runIbexSem(out, &g, fsl.loader(), jobs, quiet);
     try out.flush();
-    if (n_ok != jobs.len) std.process.exit(1);
+    if (n_ok != jobs.len or !sem_ok) std.process.exit(1);
 }
 
-// ───────────────────────── 基准 ─────────────────────────
+/// Parse every Ibex `synth`/`pass` job into one arena, then `analyzeUnits`. Returns false on failure.
+fn runIbexSem(
+    out: *std.Io.Writer,
+    g: *const zhdl.ir.Grammar,
+    loader: zhdl.preproc.Loader,
+    jobs: []const Job,
+    quiet: bool,
+) !bool {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const sa = arena.allocator();
+
+    var csts: std.ArrayList(*const zhdl.cst.Cst) = .empty;
+    var names: std.ArrayList([]const u8) = .empty;
+    for (jobs) |job| {
+        if (!std.mem.eql(u8, job.design, "ibex")) continue;
+        if (!std.mem.eql(u8, job.config, "synth")) continue;
+        if (job.expect_fail != null) continue;
+        const pre = try preprocess(sa, loader, job);
+        const text = pre.out orelse {
+            try out.print("ibex-sem: cannot preprocess {s}\n", .{job.file});
+            return false;
+        };
+        const u = try zhdl.frontend.parseOutput(sa, g, pre.pp, text, .{});
+        if (u.result.diagnostics.len != 0 or u.result.cst == null) {
+            try out.print("ibex-sem: parse failed for {s}\n", .{std.fs.path.basename(job.file)});
+            return false;
+        }
+        const held = try sa.create(zhdl.engine.ParseResult);
+        held.* = u.result;
+        const cptr: *const zhdl.cst.Cst = if (held.cst) |*c| c else unreachable;
+        try csts.append(sa, cptr);
+        try names.append(sa, std.fs.path.basename(job.file));
+    }
+    if (csts.items.len == 0) {
+        try out.writeAll("ibex-sem: no Ibex synth-pass jobs\n");
+        return false;
+    }
+
+    const an = try zhdl.sem.analyzeUnits(sa, csts.items);
+
+    // Soft: only ibex_cheriot_pkg (absent from the corpus) may be a missing package.
+    for (an.diags) |d| {
+        if (d.kind != .unresolved_package) continue;
+        if (std.mem.indexOf(u8, d.message, "ibex_cheriot_pkg") != null) continue;
+        try out.print("ibex-sem: unexpected unresolved package: {s}\n", .{d.message});
+        return false;
+    }
+
+    // Every synth-pass file must contribute a package or module symbol whose name matches the stem.
+    for (names.items) |base| {
+        const stem = if (std.mem.endsWith(u8, base, ".sv")) base[0 .. base.len - 3] else base;
+        var found = false;
+        for (an.units) |*u| {
+            if (u.findSymbol(stem, .package) != null or u.findSymbol(stem, .module) != null) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            try out.print("ibex-sem: missing design unit for {s}\n", .{base});
+            return false;
+        }
+    }
+
+    // Files that do not mention cheriot must fully resolve (with ibex_pkg in the library).
+    for (an.units, 0..) |*u, i| {
+        const base = names.items[i];
+        const src = csts.items[i].src;
+        if (std.mem.indexOf(u8, src, "ibex_cheriot_pkg") != null) continue;
+        const n = zhdl.sem.unresolvedCount(u);
+        if (n != 0) {
+            try out.print("ibex-sem: {s}: {d} unresolved name(s) after resolve\n", .{ base, n });
+            return false;
+        }
+    }
+
+    if (!quiet) {
+        try out.print("ibex-sem: {d} units lowered and resolved (cheriot package absences allowed)\n", .{csts.items.len});
+    } else {
+        try out.print("ibex-sem: {d}/{d} Ibex synth units OK\n", .{ csts.items.len, csts.items.len });
+    }
+    return true;
+}
+
+// ───────────────────────── Benchmark ─────────────────────────
 
 fn nowNs(io: std.Io) i96 {
     return std.Io.Timestamp.now(io, .awake).toNanoseconds();
 }
 
-/// 每个任务：预处理一次（单独计时），然后 词法+解析 各跑 n 轮，取最快的一轮（减少噪声）。
+/// Each job: preprocess once (timed separately), then run lex+parse n rounds and keep the fastest (to cut noise).
 fn bench(a: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, g: *const zhdl.ir.Grammar, loader: zhdl.preproc.Loader, jobs: []const Job, n: u32) !void {
     const Row = struct { design: []const u8, bytes: usize = 0, pp: i96 = 0, lex: i96 = 0, interp: i96 = 0, gen: i96 = 0 };
     var rows: std.ArrayList(Row) = .empty;
@@ -231,7 +320,7 @@ fn bench(a: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, g: *const zhdl.i
             best_gen = @min(best_gen, nowNs(io) - t);
             std.mem.doNotOptimizeAway(lx.tokens.len);
         }
-        // 按 design 汇总
+        // Aggregate by design.
         const row = for (rows.items) |*r| {
             if (std.mem.eql(u8, r.design, job.design)) break r;
         } else blk: {

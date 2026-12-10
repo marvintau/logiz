@@ -1,9 +1,9 @@
-//! gramc：检查并汇总一份 .gram 文法（把它编译成 Grammar IR，但不解析任何输入）。
+//! gramc: check and summarize a .gram grammar (compile it to a Grammar IR, without parsing any input).
 //!
 //!   gramc <grammar.gram> [--rules]
-//!   gramc <grammar.gram> --emit-zig <out.zig>    把 IR 序列化成 Zig 源码（build.zig 用它生成 comptime 解析器）
+//!   gramc <grammar.gram> --emit-zig <out.zig>    Serialize the IR to Zig source (build.zig uses this to generate the comptime parser)
 //!
-//! 文法错误（语法错误、未定义规则/token、左递归、空循环……）以 file:line:col 报出。
+//! Grammar errors (syntax errors, undefined rules/tokens, left recursion, empty loops, …) are reported as file:line:col.
 
 const std = @import("std");
 const zhdl = @import("zhdl");

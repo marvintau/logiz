@@ -1,9 +1,9 @@
-//! ir.zig — Grammar IR：与解析引擎无关的文法数据模型。
+//! ir.zig — Grammar IR: a grammar data model independent of the parse engine.
 //!
-//! 这是 design/grammar_ir.zig 草图的"可运行版"。与草图的差别：
-//!   - 运行时由 gramc 在 arena 里构建，所以字符串直接用切片，不再用字符串池；
-//!   - 词法层已编译成 DFA（见 lexgen.zig），这里只存表。
-//! 约定：所有 Id 都是扁平数组的下标。
+//! This is the runnable version of the design/grammar_ir.zig sketch. Differences from the sketch:
+//!   - Built at runtime by gramc in an arena, so strings are slices directly rather than a string pool;
+//!   - The lexer has already been compiled to a DFA (see lexgen.zig); only the tables are stored here.
+//! Convention: every Id is an index into a flat array.
 
 const std = @import("std");
 
@@ -11,11 +11,11 @@ pub const ExprId = u32;
 pub const RuleId = u32;
 pub const PrattId = u32;
 pub const HookId = u16;
-/// token 种类。0 = EOF，1 = 词法错误（无法识别的字节）。其余由文法决定。
+/// Token kind. 0 = EOF, 1 = lexical error (unrecognized bytes). The rest are defined by the grammar.
 pub const TokenKind = u16;
-/// CST 节点种类。0 = Error（错误恢复时产生）。
+/// CST node kind. 0 = Error (produced during error recovery).
 pub const NodeKind = u16;
-/// 字段名。0 = 无字段名。
+/// Field name. 0 = no field name.
 pub const FieldId = u16;
 
 pub const tok_eof: TokenKind = 0;
@@ -23,10 +23,10 @@ pub const tok_lex_error: TokenKind = 1;
 pub const node_error: NodeKind = 0;
 pub const field_none: FieldId = 0;
 
-/// expr_lists 里的一段。
+/// A span inside expr_lists.
 pub const Range = struct { start: u32, len: u32 };
 
-/// 解析表达式。PEG 的全部算子 + Pratt 入口。
+/// A parse expression. Every PEG operator, plus the Pratt entry point.
 pub const Expr = union(enum) {
     empty,
     any_token,
@@ -39,9 +39,9 @@ pub const Expr = union(enum) {
     opt: ExprId,
     and_pred: ExprId,
     not_pred: ExprId,
-    /// `^`：只在 seq 里有意义（seq 求值时识别），单独出现时等价于 empty。
+    /// `^`: meaningful only inside a seq (recognized while the seq is evaluated); on its own it is equivalent to empty.
     cut,
-    /// expect(e, "msg")：e 失败即硬错误。
+    /// expect(e, "msg"): if e fails, that is a hard error.
     expect: struct { inner: ExprId, message: []const u8 },
     /// &{ hook(peek) } / !{ hook(peek) }
     hook: struct { hook: HookId, peek: u8, negate: bool },
@@ -55,16 +55,17 @@ pub const Expr = union(enum) {
 pub const Rule = struct {
     name: []const u8,
     body: ExprId,
-    /// null = 不产生自己的节点（@inline，或所有分支都写了 `=> Kind`）。
+    /// null = do not produce a node of its own (@inline, or every alternative wrote `=> Kind`).
     node_kind: ?NodeKind,
     memo: bool = false,
     elide: bool = false,
     label: ?[]const u8 = null,
-    /// @recover(...)：同步 token。recover_consume[i] 为 true（DSL 里写 'x'+）的会被吃进
-    /// Error 节点（如 ';'、'endmodule'），否则只是"停在它前面"（如下一个 'module'）。
+    /// @recover(...): synchronization tokens. Entries with recover_consume[i] true (written 'x'+ in the DSL)
+    /// are consumed into the Error node (e.g. ';' or 'endmodule'); the others only mean "stop in front of it"
+    /// (e.g. the next 'module').
     recover: []const TokenKind = &.{},
     recover_consume: []const bool = &.{},
-    /// 源码位置（.gram 里的行号），用于 gramc 报错。
+    /// Source location (line number in the .gram), used when gramc reports an error.
     line: u32 = 0,
 };
 
@@ -73,7 +74,7 @@ pub const OpForm = enum { prefix, infix, postfix };
 
 pub const OpEntry = struct {
     form: OpForm,
-    /// 1 起算的层级，越大越紧。
+    /// Level, counted from 1; a larger level binds tighter.
     level: u16,
     assoc: Assoc,
     pattern: ExprId,
@@ -83,11 +84,11 @@ pub const OpEntry = struct {
 pub const Pratt = struct {
     operand: ExprId,
     entries: []const OpEntry,
-    /// 所属规则的 @label：操作数缺失时报 "expected <label>"
+    /// @label of the owning rule: a missing operand is reported as "expected <label>"
     label: ?[]const u8 = null,
 };
 
-/// 绑定力：左结合 (2k, 2k+1)，右结合 (2k+1, 2k)；前缀操作数下限 2k；后缀 left = 2k。
+/// Binding power: left-associative (2k, 2k+1), right-associative (2k+1, 2k); prefix operand floor is 2k; postfix left = 2k.
 pub fn infixBp(level: u16, assoc: Assoc) struct { left: u32, right: u32 } {
     const k: u32 = level;
     return switch (assoc) {
@@ -102,17 +103,17 @@ pub fn postfixBp(level: u16) u32 {
     return 2 * @as(u32, level);
 }
 
-/// DFA 词法表（由 lexgen.zig 生成）。
+/// DFA lexer tables (produced by lexgen.zig).
 pub const LexTables = struct {
-    /// trans[state * 256 + byte] = 下一个状态；dead = 无转移。
+    /// trans[state * 256 + byte] = next state; dead = no transition.
     trans: []const u32,
-    /// accept[state] = 该状态接受的 token 种类；no_accept = 不接受。
+    /// accept[state] = the token kind this state accepts; no_accept = not accepting.
     accept: []const TokenKind,
-    /// skip[kind] = 这种 token 是 trivia。
+    /// skip[kind] = this token kind is trivia.
     skip: []const bool,
-    /// 关键字表：在 keyword_base 种类的 token 上查文本。按 text 排序（二分查找）。
-    /// 用排好序的切片而不是哈希表，是为了让整个 Grammar 都是"纯数据"，
-    /// 可以被 gramc --emit-zig 序列化成 Zig 源码、在 comptime 使用。
+    /// Keyword table: look up the text of tokens whose kind is keyword_base. Sorted by text (binary search).
+    /// A sorted slice is used instead of a hash table so the whole Grammar stays "pure data"
+    /// and can be serialized to Zig source by gramc --emit-zig, then used at comptime.
     keywords: []const Keyword,
     keyword_base: ?TokenKind,
 
@@ -145,17 +146,17 @@ pub const Grammar = struct {
     pratts: []const Pratt,
     hook_names: []const []const u8,
 
-    /// 显示名：EOF、Ident、'module'、'(' ……
+    /// Display names: EOF, Ident, 'module', '(' , …
     token_names: []const []const u8,
     node_names: []const []const u8,
     field_names: []const []const u8,
 
     lex: LexTables,
-    /// 错误恢复时用来配对的括号（options.brackets）。
+    /// Bracket pairs used for matching during error recovery (options.brackets).
     brackets: []const [2]TokenKind,
     memo_mode: MemoMode,
 
-    /// Pratt 内置字段名。
+    /// Built-in Pratt field names.
     f_lhs: FieldId,
     f_rhs: FieldId,
     f_op: FieldId,
@@ -167,7 +168,7 @@ pub const Grammar = struct {
         return g.lists[r.start..][0..r.len];
     }
 
-    /// 按显示名找 token 种类（例如 "Ident"、"'typedef'"）。
+    /// Look up a token kind by display name (for example "Ident" or "'typedef'").
     pub fn tokenKind(g: *const Grammar, name: []const u8) ?TokenKind {
         for (g.token_names, 0..) |n, i| if (std.mem.eql(u8, n, name)) return @intCast(i);
         return null;
@@ -183,7 +184,7 @@ pub const Grammar = struct {
 };
 
 test "binding powers" {
-    // 一元（level 14）的操作数下限 28 > ** (level 13) 的 left 26 → -a ** b == (-a) ** b
+    // Unary (level 14) operand floor 28 > left 26 of ** (level 13) → -a ** b == (-a) ** b
     try std.testing.expect(prefixBp(14) > infixBp(13, .left).left);
     const l = infixBp(11, .left);
     try std.testing.expect(l.left < l.right);

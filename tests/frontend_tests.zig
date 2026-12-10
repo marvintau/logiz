@@ -1,5 +1,5 @@
-//! 前端集成测试：用真正的 grammars/sv_subset.gram 解析 SystemVerilog 片段。
-//! 文法和 .sv 都通过 @embedFile 嵌入（见 build.zig 的 addAnonymousImport）。
+//! Frontend integration tests: parse SystemVerilog fragments with the real grammars/sv_subset.gram.
+//! The grammar and the .sv sources are both embedded with @embedFile (see addAnonymousImport in build.zig).
 
 const std = @import("std");
 const zhdl = @import("zhdl");
@@ -9,7 +9,7 @@ const Cst = zhdl.cst.Cst;
 const gram_src = @embedFile("sv_subset.gram");
 const counter_src = @embedFile("counter.sv");
 
-/// 每个测试一个 arena：文法编译 + 解析的所有内存一起释放。
+/// One arena per test: all memory from grammar compilation and parsing is freed together.
 const Fixture = struct {
     arena: std.heap.ArenaAllocator,
     g: zhdl.ir.Grammar,
@@ -31,7 +31,7 @@ const Fixture = struct {
     fn parse(f: *Fixture, src: []const u8) !zhdl.engine.ParseResult {
         return zhdl.engine.parse(f.arena.allocator(), &f.g, src, .{});
     }
-    /// 解析一段表达式：包进 `module m; assign x = <expr>; endmodule`，返回 assign 右边的节点。
+    /// Parse an expression: wrap it in `module m; assign x = <expr>; endmodule` and return the node on the right-hand side of the assign.
     fn expr(f: *Fixture, comptime e: []const u8) !struct { c: Cst, n: u32 } {
         const res = try f.parse("module m; assign x = " ++ e ++ "; endmodule\n");
         try expectNoDiags(res);
@@ -47,7 +47,7 @@ fn expectNoDiags(res: zhdl.engine.ParseResult) !void {
     try std.testing.expect(res.cst != null);
 }
 
-/// 把表达式子树打印成全括号形式，例如 (a + (b * c))，用来断言树的形状。
+/// Print an expression subtree fully parenthesized, for example (a + (b * c)), in order to assert the shape of the tree.
 fn sexpr(c: *const Cst, n: u32, w: *std.Io.Writer) !void {
     const k = c.kindName(n);
     const kids = c.kids(n);
@@ -89,19 +89,19 @@ test "counter.sv parses without diagnostics and round-trips byte-for-byte" {
     const c = res.cst.?;
     try std.testing.expect(try c.roundTrip(f.arena.allocator()));
 
-    // 根是 SourceText，里面有一个 ModuleDecl，名字是 counter
+    // The root is SourceText. Inside it is one ModuleDecl, named counter.
     try std.testing.expectEqualStrings("SourceText", c.kindName(c.root));
     const m = c.findKind(c.root, "ModuleDecl").?;
     try std.testing.expectEqualStrings("counter", c.tokenText(c.childByField(m, "name").?.index));
-    // 两个参数端口、8 个 ANSI 端口
+    // Two parameter ports, and 8 ANSI ports.
     var n_ports: usize = 0;
     const pl = c.childByField(m, "ports").?.index;
     for (c.kids(pl)) |ch| if (!ch.is_token and std.mem.eql(u8, c.kindName(ch.index), "AnsiPort")) {
         n_ports += 1;
     };
     try std.testing.expectEqual(@as(usize, 8), n_ports);
-    // always_ff 里的赋值是非阻塞的：第一个 AssignStmt 在 always_comb 里（'='），
-    // 每个 AssignStmt 的 op 字段都是 '=' 或 '<='，且至少有一个 '<='
+    // Assignments inside always_ff are nonblocking. The first AssignStmt is inside always_comb ('=').
+    // Every AssignStmt's op field is '=' or '<=', and at least one of them is '<='.
     var n_nb: usize = 0;
     for (c.nodes, 0..) |nd, i| if (std.mem.eql(u8, c.g.node_names[nd.kind], "AssignStmt")) {
         const op = c.tokenText(c.childByField(@intCast(i), "op").?.index);
@@ -120,7 +120,7 @@ test "lossless: comments, odd whitespace and trailing trivia survive" {
     try std.testing.expect(try res.cst.?.roundTrip(f.arena.allocator()));
 }
 
-// ───────────────────────── 优先级与结合性 ─────────────────────────
+// ───────────────────────── Precedence and associativity ─────────────────────────
 
 test "precedence: * binds tighter than +, + tighter than ==, == tighter than &&" {
     const f = try Fixture.init();
@@ -129,7 +129,7 @@ test "precedence: * binds tighter than +, + tighter than ==, == tighter than &&"
     try expectShape(f, "a * b + c", "((a * b) + c)");
     try expectShape(f, "a + b == c && d", "(((a + b) == c) && d)");
     try expectShape(f, "a < b || c >= d", "((a < b) || (c >= d))");
-    try expectShape(f, "a & b == c", "(a & (b == c))"); // SV：& 比 == 低
+    try expectShape(f, "a & b == c", "(a & (b == c))"); // SV: & binds looser than ==
     try expectShape(f, "a | b ^ c & d", "(a | (b ^ (c & d)))");
     try expectShape(f, "a << 1 + b", "(a << (1 + b))");
 }
@@ -148,7 +148,7 @@ test "unary: reductions and minus bind tighter than **, selects tighter than una
     defer f.deinit();
     try expectShape(f, "-a ** b", "((- a) ** b)");
     try expectShape(f, "&a && b", "((& a) && b)");
-    try expectShape(f, "^a ^ b", "((^ a) ^ b)"); // 一元归约 vs 二元异或，靠位置区分
+    try expectShape(f, "^a ^ b", "((^ a) ^ b)"); // unary reduction vs binary xor, distinguished by position
     try expectShape(f, "~|a[3:0]", "(~| (a ([ 3 : 0 ])))");
     try expectShape(f, "!a == b", "((! a) == b)");
 }
@@ -165,7 +165,7 @@ test "CST fields: BinaryExpr has lhs/op/rhs, ConditionalExpr has mid" {
     try std.testing.expectEqualStrings("NameExpr", c.kindName(c.childByField(add, "lhs").?.index));
 }
 
-// ───────────────────────── 歧义 ─────────────────────────
+// ───────────────────────── Ambiguities ─────────────────────────
 
 test "ambiguity: `foo bar;` is a declaration, `foo bar (...);` an instance" {
     const f = try Fixture.init();
@@ -192,7 +192,7 @@ test "ambiguity: `parameter WIDTH = 8` and `input a, b` treat the identifier as 
     const c = res.cst.?;
     const pp = c.findKind(c.root, "ParamAssign").?;
     try std.testing.expectEqualStrings("WIDTH", c.tokenText(c.childByField(pp, "name").?.index));
-    try std.testing.expect(c.findKind(c.root, "NamedType") == null); // 没有误判成类型
+    try std.testing.expect(c.findKind(c.root, "NamedType") == null); // not misread as a type
 }
 
 test "ambiguity: `#(b)` is a neutral ExprArg by default, TypeArg with the typedef prescan hook" {
@@ -202,12 +202,12 @@ test "ambiguity: `#(b)` is a neutral ExprArg by default, TypeArg with the typede
         \\typedef logic [3:0] nib_t;
         \\module m; fifo #(nib_t) u (); endmodule
     ;
-    // 默认（钩子恒 false）：中性解析
+    // Default (the hook always returns false): a neutral parse.
     const r1 = try f.parse(src);
     try expectNoDiags(r1);
     try std.testing.expect(r1.cst.?.findKind(r1.cst.?.root, "ExprArg") != null);
     try std.testing.expect(r1.cst.?.findKind(r1.cst.?.root, "TypeArg") == null);
-    // 启用预扫描钩子：nib_t 被认作类型
+    // With the prescan hook enabled, nib_t is recognized as a type.
     const a = f.arena.allocator();
     const lx = try zhdl.lexer.lex(a, &f.g, src);
     var pre = try zhdl.sv_hooks.TypeNamePrescan.init(a, &f.g, src, lx);
@@ -223,7 +223,7 @@ test "@(*) is accepted although the lexer cuts '(*'" {
     try expectNoDiags(res);
 }
 
-// ───────────────────────── 错误报告 ─────────────────────────
+// ───────────────────────── Error reporting ─────────────────────────
 
 fn diagAt(res: zhdl.engine.ParseResult, src: []const u8, idx: usize) struct { line: u32, col: u32, msg: []const u8 } {
     const d = res.diagnostics[idx];
@@ -246,7 +246,7 @@ test "syntax error: missing operand is reported at the ';' with 'expected expres
     try std.testing.expectEqual(@as(u32, 2), d.line);
     try std.testing.expectEqual(@as(u32, 18), d.col);
     try std.testing.expectEqualStrings("expected expression, found ';'", d.msg);
-    // 恢复后继续解析：第二条 assign 还在，CST 里有一个 Error 节点，且仍然无损
+    // Parsing resumes after recovery: the second assign is still there, the CST contains an Error node, and it is still lossless.
     const c = res.cst.?;
     try std.testing.expect(c.findKind(c.root, "Error") != null);
     try std.testing.expect(c.findKind(c.root, "ContinuousAssign") != null);
@@ -271,10 +271,10 @@ test "syntax error inside always block recovers at statement level" {
     try std.testing.expectEqual(@as(u32, 3), d.line);
     try std.testing.expectEqual(@as(u32, 10), d.col);
     const c = res.cst.?;
-    try std.testing.expect(c.findKind(c.root, "ContinuousAssign") != null); // 后面的条目没被吞掉
+    try std.testing.expect(c.findKind(c.root, "ContinuousAssign") != null); // the following item was not swallowed
 }
 
-// ───────────────────────── 不可综合的语法被拒绝 ─────────────────────────
+// ───────────────────────── Non-synthesizable syntax is rejected ─────────────────────────
 
 test "non-synthesizable: `initial` block is rejected by the grammar" {
     const f = try Fixture.init();
@@ -318,7 +318,7 @@ test "non-synthesizable: real literals are not tokens of this language" {
     try std.testing.expect(res.diagnostics.len >= 1);
 }
 
-// ───────────────────────── 引擎本身（与 SV 无关） ─────────────────────────
+// ───────────────────────── The engine itself (independent of SV) ─────────────────────────
 
 test "memoization: @memo expr is hit when {a,b} backtracks from replication" {
     const f = try Fixture.init();
@@ -356,7 +356,7 @@ test "toy grammar: the engine is language-agnostic" {
     try std.testing.expect(std.mem.indexOf(u8, bad.diagnostics[0].message, "missing ';'") != null);
 }
 
-// ───────────────────────── 预处理器 + 解析器 ─────────────────────────
+// ───────────────────────── Preprocessor + parser ─────────────────────────
 
 const MemFs = struct {
     files: []const [2][]const u8,
@@ -398,7 +398,7 @@ test "preprocessor + parser: include, macros, token origins, lossless" {
     try std.testing.expectEqual(@as(usize, 0), pp.diags.items.len);
     try expectNoDiags(u.result);
     try std.testing.expect(try u.roundTrip(a));
-    // `cnt_q` 的声明 token 来自 `REG 展开，并指回 top.sv 第 4 行
+    // The declaration token for `cnt_q` comes from expanding `REG, and points back to line 4 of top.sv.
     const origins = try u.tokenOrigins(a);
     var found = false;
     for (u.result.lex.tokens, origins) |t, o| {
@@ -429,7 +429,7 @@ test "preprocessor + parser: syntax error inside macro expansion reports the cal
     try std.testing.expect(std.mem.indexOf(u8, txt, "in expansion of macro `BAD (defined at rtl/top.sv:6:11)") != null);
 }
 
-// ───────────────────────── v0.3 文法覆盖 ─────────────────────────
+// ───────────────────────── v0.3 grammar coverage ─────────────────────────
 
 const features_src = @embedFile("features.sv");
 
@@ -451,7 +451,7 @@ test "features.sv: every v0.3 construct parses, round-trips, and produces the ex
         "PropertyDecl",  "SequenceDecl",       "DefaultClocking", "DefaultDisable",      "ImplicationProp",
         "DelaySeq",      "RepetitionSeq",      "ElabTask",        "PackageExportDecl",
     };
-    // 注意：u(a, , b) 里的空连接是一个"空节点"，按 CST 规则会被丢掉；位置信息仍可由逗号 token 还原。
+    // Note: the empty connection in u(a, , b) is an "empty node" and is dropped by the CST rules; its position can still be recovered from the comma token.
     for (kinds) |k| {
         if (c.findKind(c.root, k) == null) {
             std.debug.print("missing node kind {s}\n", .{k});
@@ -460,7 +460,7 @@ test "features.sv: every v0.3 construct parses, round-trips, and produces the ex
     }
 }
 
-/// 解析 `assert property (<body>);`，返回 property 表达式的全括号形式（用于断言运算符优先级）
+/// Parse `assert property (<body>);` and return the fully parenthesized form of the property expression (used to check assertion-operator precedence).
 fn propShapeRt(f: *Fixture, body: []const u8) ![]const u8 {
     const src = try std.fmt.allocPrint(f.arena.allocator(), "module m; assert property ({s}); endmodule\n", .{body});
     const res = try f.parse(src);
@@ -487,13 +487,13 @@ fn sexprAny(c: *const Cst, n: u32, w: *std.Io.Writer) !void {
 test "property operators follow IEEE 1800 table 16-3" {
     const f = try Fixture.init();
     defer f.deinit();
-    // |-> 最低（右结合），## 比 and/or 紧，[*] 最紧
+    // |-> is loosest (and right-associative), ## binds tighter than and/or, and [*] is tightest.
     for ([_][2][]const u8{
-        .{ "a |-> b ##1 c or d", "(a |-> ((b (## 1) c) or d))" }, // |-> 最低；## 比 or 紧
-        .{ "a |-> b |=> c", "(a |-> (b |=> c))" }, // 蕴含右结合
-        .{ "a [*2] ##[1:$] b", "((a ([* 2 ])) (## [ 1 : $ ]) b)" }, // 重复最紧
-        .{ "not a and b", "((not a) and b)" }, // not 比 and 紧
-        .{ "a && b |-> c", "((a && b) |-> c)" }, // && 是表达式运算符：整体是 property 的原子
+        .{ "a |-> b ##1 c or d", "(a |-> ((b (## 1) c) or d))" }, // |-> is loosest; ## binds tighter than or
+        .{ "a |-> b |=> c", "(a |-> (b |=> c))" }, // implication is right-associative
+        .{ "a [*2] ##[1:$] b", "((a ([* 2 ])) (## [ 1 : $ ]) b)" }, // repetition binds tightest
+        .{ "not a and b", "((not a) and b)" }, // not binds tighter than and
+        .{ "a && b |-> c", "((a && b) |-> c)" }, // && is an expression operator: the whole thing is an atom of the property
     }) |cs| try std.testing.expectEqualStrings(cs[1], try propShapeRt(f, cs[0]));
 }
 
@@ -513,7 +513,7 @@ test "a non-synthesizable item is reported and skipped; the rest of the module s
     try std.testing.expect(std.mem.indexOf(u8, res.diagnostics[0].message, "found 'initial'") != null);
     const c = res.cst.?;
     try std.testing.expect(try c.roundTrip(f.arena.allocator()));
-    try std.testing.expect(c.findKind(c.root, "ContinuousAssign") != null); // assign 没被吞掉
+    try std.testing.expect(c.findKind(c.root, "ContinuousAssign") != null); // the assign was not swallowed
 }
 
 test "excluded (non-synthesizable) constructs are rejected by the grammar itself" {
@@ -542,7 +542,7 @@ test "excluded (non-synthesizable) constructs are rejected by the grammar itself
     }
 }
 
-// ───────────────────────── 生成的解析器 ─────────────────────────
+// ───────────────────────── Generated parser ─────────────────────────
 
 test "generated parser: comptime IR equals the runtime-compiled grammar" {
     const f = try Fixture.init();
@@ -562,11 +562,11 @@ test "generated parser produces identical results to the interpreter (valid inpu
     const inputs = [_][]const u8{
         counter_src,
         features_src,
-        "module m; assign x = a + ; endmodule\n", // 语法错误
-        "module m;\n  initial x = 1;\n  assign y = 2;\nendmodule\n", // bad_module_item 恢复
-        "module m; always_comb begin x = ; y = 1; end endmodule\n", // 语句级恢复
-        "module m (input a; endmodule\n", // 头部错误 → 顶层恢复
-        "module m; assign x = 3.14; endmodule\n", // 词法错误
+        "module m; assign x = a + ; endmodule\n", // syntax error
+        "module m;\n  initial x = 1;\n  assign y = 2;\nendmodule\n", // bad_module_item recovery
+        "module m; always_comb begin x = ; y = 1; end endmodule\n", // statement-level recovery
+        "module m (input a; endmodule\n", // header error → top-level recovery
+        "module m; assign x = 3.14; endmodule\n", // lexical error
     };
     for (inputs) |src| {
         const r1 = try zhdl.engine.parse(a, &f.g, src, .{});
@@ -576,10 +576,268 @@ test "generated parser produces identical results to the interpreter (valid inpu
             return error.TestExpectedEqual;
         }
     }
-    // 自检：差分比较确实能发现不同
+    // Self-check: the diff really does notice a difference.
     const x = try zhdl.engine.parse(a, &f.g, "module m; endmodule\n", .{});
     const y = try sv_parser.Parser.parse(a, "module n; endmodule\n", .{});
     const z = try sv_parser.Parser.parse(a, "module m; wire w; endmodule\n", .{});
-    try std.testing.expect(try zhdl.frontend.diffResults(a, x, y) == null); // 只有标识符文本不同：结构相同
+    try std.testing.expect(try zhdl.frontend.diffResults(a, x, y) == null); // only the identifier text differs; the structure is the same
     try std.testing.expect(try zhdl.frontend.diffResults(a, x, z) != null);
+}
+
+// ───────────────────────── Semantic layer (CST → AST, names) ─────────────────────────
+
+const ibex_pkg_src = @embedFile("ibex_pkg.sv");
+const ibex_alu_src = @embedFile("ibex_alu.sv");
+const ibex_counter_src = @embedFile("ibex_counter.sv");
+
+fn noFile(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8) ?[]const u8 {
+    return null;
+}
+
+fn holdCst(res: *zhdl.engine.ParseResult) *const Cst {
+    return if (res.cst) |*c| c else unreachable;
+}
+
+fn analyzeSrcs(f: *Fixture, srcs: []const []const u8) !zhdl.sem.Analysis {
+    const a = f.arena.allocator();
+    const csts = try a.alloc(*const Cst, srcs.len);
+    for (srcs, 0..) |src, i| {
+        const held = try a.create(zhdl.engine.ParseResult);
+        held.* = try f.parse(src);
+        try expectNoDiags(held.*);
+        csts[i] = holdCst(held);
+    }
+    return zhdl.sem.analyzeUnits(a, csts);
+}
+
+fn pathEq(a: []const []const u8, b: []const []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| if (!std.mem.eql(u8, x, y)) return false;
+    return true;
+}
+
+fn dumpUnresolved(an: *const zhdl.sem.Analysis) void {
+    for (an.diags) |d| std.debug.print("diag {s}: {s}\n", .{ @tagName(d.kind), d.message });
+    for (an.units, 0..) |*u, ui| {
+        for (u.exprs.items) |e| {
+            if (e != .name or !e.name.bind or e.name.resolved != .none) continue;
+            std.debug.print("unit {d} name", .{ui});
+            for (e.name.path.segments) |s| std.debug.print("::{s}", .{s});
+            std.debug.print("\n", .{});
+        }
+        for (u.types.items) |t| {
+            if (t != .named or !t.named.bind or t.named.resolved != .none) continue;
+            std.debug.print("unit {d} type", .{ui});
+            for (t.named.path.segments) |s| std.debug.print("::{s}", .{s});
+            std.debug.print("\n", .{});
+        }
+    }
+}
+
+fn expectClean(an: *const zhdl.sem.Analysis) !void {
+    var n: usize = 0;
+    for (an.units) |*u| n += zhdl.sem.unresolvedCount(u);
+    if (n != 0) {
+        dumpUnresolved(an);
+        std.debug.print("unresolved count {d}\n", .{n});
+        return error.TestExpectedEqual;
+    }
+}
+
+fn unitWith(an: *const zhdl.sem.Analysis, name: []const u8, kind: zhdl.ast.SymKind) !*const zhdl.ast.Ast {
+    for (an.units) |*u| if (u.findSymbol(name, kind) != null) return u;
+    std.debug.print("missing {s} {s}\n", .{ @tagName(kind), name });
+    return error.TestExpectedEqual;
+}
+
+fn expectSym(tree: *const zhdl.ast.Ast, name: []const u8, kind: zhdl.ast.SymKind) !void {
+    if (tree.findSymbol(name, kind) == null) {
+        std.debug.print("missing symbol {s} ({s})\n", .{ name, @tagName(kind) });
+        return error.TestExpectedEqual;
+    }
+}
+
+fn expectName(
+    an: *const zhdl.sem.Analysis,
+    tree: *const zhdl.ast.Ast,
+    segs: []const []const u8,
+    kind: zhdl.ast.SymKind,
+) !void {
+    for (tree.exprs.items) |e| {
+        if (e != .name or !e.name.bind or !pathEq(e.name.path.segments, segs)) continue;
+        const sym = zhdl.sem.resolvedSymbol(&an.lib, tree, e.name.unit, e.name.resolved) orelse continue;
+        if (sym.kind == kind) return;
+    }
+    std.debug.print("name not bound as {s}\n", .{@tagName(kind)});
+    return error.TestExpectedEqual;
+}
+
+fn expectNamedType(
+    an: *const zhdl.sem.Analysis,
+    tree: *const zhdl.ast.Ast,
+    segs: []const []const u8,
+    kind: zhdl.ast.SymKind,
+) !void {
+    for (tree.types.items) |t| {
+        if (t != .named or !pathEq(t.named.path.segments, segs)) continue;
+        const sym = zhdl.sem.resolvedSymbol(&an.lib, tree, t.named.unit, t.named.resolved) orelse continue;
+        if (sym.kind == kind) return;
+    }
+    std.debug.print("named type not bound as {s}\n", .{@tagName(kind)});
+    return error.TestExpectedEqual;
+}
+
+test "semantic: counter.sv resolves params, ports, and WIDTH in a parameter dimension" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const an = try analyzeSrcs(f, &.{counter_src});
+    try expectClean(&an);
+    const tree = try unitWith(&an, "counter", .module);
+    try expectSym(tree, "WIDTH", .value_param);
+    try expectSym(tree, "STEP", .value_param);
+    try expectSym(tree, "clk", .port);
+    try expectSym(tree, "q", .port);
+    try expectSym(tree, "next_q", .var_);
+
+    const step = tree.sym(tree.findSymbol("STEP", .value_param).?).?;
+    const ty_i = zhdl.ast.indexOf(step.ty) orelse return error.TestExpectedEqual;
+    try std.testing.expect(tree.types.items[ty_i] == .implicit);
+    const dims = tree.types.items[ty_i].implicit.packed_dims;
+    try std.testing.expect(dims.len >= 1);
+    const hi_i = zhdl.ast.indexOf(dims[0].hi) orelse return error.TestExpectedEqual;
+    try std.testing.expect(tree.exprs.items[hi_i] == .binary);
+    const lhs_i = zhdl.ast.indexOf(tree.exprs.items[hi_i].binary.lhs) orelse return error.TestExpectedEqual;
+    const nm = tree.exprs.items[lhs_i].name;
+    try std.testing.expect(pathEq(nm.path.segments, &.{"WIDTH"}));
+    const width = zhdl.sem.resolvedSymbol(&an.lib, tree, nm.unit, nm.resolved) orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(zhdl.ast.SymKind.value_param, width.kind);
+    try std.testing.expectEqualStrings("WIDTH", width.name);
+}
+
+test "semantic: import p::* binds typedef t, and #(t) is reclassified as a type argument" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const src =
+        \\package p;
+        \\  typedef logic [3:0] t;
+        \\  localparam t X = 0;
+        \\endpackage
+        \\module m;
+        \\  import p::*;
+        \\  t y;
+        \\  fifo #(t) u();
+        \\endmodule
+        \\
+    ;
+    const an = try analyzeSrcs(f, &.{src});
+    try expectClean(&an);
+    const tree = try unitWith(&an, "m", .module);
+    try expectSym(tree, "t", .typedef);
+    try expectSym(tree, "y", .var_);
+    try expectNamedType(&an, tree, &.{"t"}, .typedef);
+
+    var saw_type_arg = false;
+    for (tree.items.items) |it| {
+        if (it != .inst) continue;
+        try std.testing.expectEqualStrings("fifo", it.inst.mod_name);
+        try std.testing.expect(it.inst.params.len >= 1);
+        switch (it.inst.params[0]) {
+            .type_arg => |tid| {
+                const ti = zhdl.ast.indexOf(tid) orelse return error.TestExpectedEqual;
+                const ty = tree.types.items[ti].named;
+                try std.testing.expect(pathEq(ty.path.segments, &.{"t"}));
+                const sym = zhdl.sem.resolvedSymbol(&an.lib, tree, ty.unit, ty.resolved).?;
+                try std.testing.expectEqual(zhdl.ast.SymKind.typedef, sym.kind);
+                saw_type_arg = true;
+            },
+            else => return error.TestExpectedEqual,
+        }
+    }
+    try std.testing.expect(saw_type_arg);
+}
+
+test "semantic: opcode_e'(x) is a type cast and 32'(x) is a width cast" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const src =
+        \\module m;
+        \\  typedef enum logic [5:0] { OP_ADD } opcode_e;
+        \\  logic [5:0] x;
+        \\  logic [5:0] a;
+        \\  logic [31:0] b;
+        \\  assign a = opcode_e'(x);
+        \\  assign b = 32'(x);
+        \\endmodule
+        \\
+    ;
+    const an = try analyzeSrcs(f, &.{src});
+    try expectClean(&an);
+    const tree = try unitWith(&an, "m", .module);
+    var saw_type = false;
+    var saw_width = false;
+    for (tree.exprs.items) |e| {
+        if (e != .cast) continue;
+        if (e.cast.style == .type_cast) {
+            const ti = zhdl.ast.indexOf(e.cast.type_part) orelse continue;
+            if (tree.types.items[ti] != .named) continue;
+            const ty = tree.types.items[ti].named;
+            if (!pathEq(ty.path.segments, &.{"opcode_e"})) continue;
+            const sym = zhdl.sem.resolvedSymbol(&an.lib, tree, ty.unit, ty.resolved).?;
+            try std.testing.expectEqual(zhdl.ast.SymKind.typedef, sym.kind);
+            saw_type = true;
+        } else if (e.cast.style == .width_cast) {
+            const wi = zhdl.ast.indexOf(e.cast.width) orelse continue;
+            if (tree.exprs.items[wi] != .number) continue;
+            if (!std.mem.eql(u8, tree.exprs.items[wi].number, "32")) continue;
+            saw_width = true;
+        }
+    }
+    try std.testing.expect(saw_type);
+    try std.testing.expect(saw_width);
+}
+
+test "semantic: a missing package is a diagnostic and analysis still returns" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const src =
+        \\module m;
+        \\  import missing_pkg::*;
+        \\  logic x;
+        \\endmodule
+        \\
+    ;
+    const an = try analyzeSrcs(f, &.{src});
+    const tree = try unitWith(&an, "m", .module);
+    try std.testing.expect(zhdl.sem.unresolvedCount(tree) > 0);
+    var saw = false;
+    for (an.diags) |d| if (d.kind == .unresolved_package) {
+        saw = true;
+    };
+    try std.testing.expect(saw);
+}
+
+test "semantic: ibex_pkg and ibex_alu resolve package types and enum members" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const an = try analyzeSrcs(f, &.{ ibex_pkg_src, ibex_alu_src });
+    try expectClean(&an);
+    try std.testing.expect(an.lib.find("ibex_pkg") != null);
+    const pkg = try unitWith(&an, "ibex_pkg", .package);
+    try expectSym(pkg, "alu_op_e", .typedef);
+    const alu = try unitWith(&an, "ibex_alu", .module);
+    try expectName(&an, alu, &.{"ALU_ADD"}, .enum_member);
+    try expectName(&an, alu, &.{"RV32BNone"}, .enum_member);
+    try expectNamedType(&an, alu, &.{ "ibex_pkg", "rv32b_e" }, .typedef);
+}
+
+test "semantic: ibex_counter lowers and resolves after preprocessing" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    var pp = zhdl.preproc.Preprocessor.init(a, .{}, .{ .ctx = null, .read = noFile }, &.{});
+    const out = try pp.processText("ibex_counter.sv", ibex_counter_src);
+    const an = try analyzeSrcs(f, &.{ ibex_pkg_src, out.text });
+    try expectClean(&an);
+    _ = try unitWith(&an, "ibex_counter", .module);
+    _ = try unitWith(&an, "ibex_pkg", .package);
 }

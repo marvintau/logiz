@@ -1,21 +1,21 @@
-//! zhdl-parse：预处理 + 解析一个或多个源文件，打印诊断与 CST，并做无损往返检查。
+//! zhdl-parse: preprocess and parse one or more source files, print diagnostics and the CST, and check a lossless round trip.
 //!
-//!   zhdl-parse [选项] <grammar.gram> <input>...
-//!   zhdl-parse --generated [选项] <input>...     用构建时生成的 SV 解析器（不读 .gram）
-//!     -I<dir> / -I <dir>  `include 搜索目录（可多次）
-//!     -D<NAME>[=<VAL>]    预定义宏（可多次）
-//!     -E                  只预处理：把展开后的文本打印到 stdout
-//!     --no-translate-off  不跳过 // pragma translate_off … translate_on 之间的代码
-//!                         （默认跳过，与综合工具一致；--translate-off 仍接受，表示默认行为）
-//!     --no-pp             不跑预处理器（输入里有 ` 指令会变成词法错误）
-//!     --no-dump           不打印 CST
-//!     --sv-type-prescan   启用 SV 的 typedef 预扫描钩子（is_type_name）
-//!     --generated         用 comptime 生成的解析器（grammars/sv_subset.gram 在构建时编进来的）
-//!     --stats             打印 token 数、事件数、memo 命中等统计
+//!   zhdl-parse [options] <grammar.gram> <input>...
+//!   zhdl-parse --generated [options] <input>...  use the SV parser generated at build time (does not read a .gram)
+//!     -I<dir> / -I <dir>  `include search directory (repeatable)
+//!     -D<NAME>[=<VAL>]    predefined macro (repeatable)
+//!     -E                  preprocess only: print the expanded text to stdout
+//!     --no-translate-off  do not skip code between // pragma translate_off … translate_on
+//!                         (skipped by default, matching synthesis tools; --translate-off is still accepted and means the default)
+//!     --no-pp             do not run the preprocessor (` directives in the input become lexer errors)
+//!     --no-dump           do not print the CST
+//!     --sv-type-prescan   enable the SV typedef prescan hook (is_type_name)
+//!     --generated         use the comptime-generated parser (grammars/sv_subset.gram, compiled in at build time)
+//!     --stats             print token count, event count, memo hits, and related stats
 //!
-//! 多个输入文件按顺序处理，共享宏定义（一个编译单元），与常见仿真器行为一致。
-//! 文法在运行时编译（解释器模式），所以改 .gram 不需要重新编译本程序。
-//! 退出码：0 = 全部成功且无诊断且往返一致；1 = 有错误；2 = 用法错误。
+//! Multiple input files are processed in order and share macro definitions (one compilation unit), matching common simulator behavior.
+//! The grammar is compiled at runtime (interpreter mode), so editing a .gram does not require rebuilding this program.
+//! Exit code: 0 = everything succeeded, with no diagnostics and a matching round trip; 1 = errors; 2 = usage error.
 
 const std = @import("std");
 const zhdl = @import("zhdl");
@@ -77,7 +77,7 @@ pub fn main(init: std.process.Init) !void {
         } else try paths.append(a, arg);
     }
     const cwd = std.Io.Dir.cwd();
-    // 1. 文法：--generated 时用编译进来的；否则运行时编译 .gram（解释器）
+    // 1. Grammar: with --generated, use the one compiled in; otherwise compile the .gram at runtime (interpreter).
     var g: zhdl.ir.Grammar = undefined;
     var inputs: []const []const u8 = undefined;
     if (generated) {
@@ -104,7 +104,7 @@ pub fn main(init: std.process.Init) !void {
         };
     }
 
-    // 2. 预处理器（所有输入共享）
+    // 2. Preprocessor (shared by every input)
     const fsl: zhdl.frontend.FsLoader = .{ .io = io };
     var pp = zhdl.preproc.Preprocessor.init(a, .{ .honor_translate_off = translate_off }, fsl.loader(), incdirs.items);
     for (defines.items) |d| try pp.defineFromCli(d);
@@ -134,9 +134,9 @@ pub fn main(init: std.process.Init) !void {
             continue;
         }
 
-        // 3. 词法 + 解析 + 诊断
+        // 3. Lex + parse + diagnostics
         const u = if (generated) blk: {
-            // 生成的解析器：与解释器同样的流程，只是解析函数换成 comptime 生成的
+            // Generated parser: same flow as the interpreter, with the parse function swapped for the comptime-generated one.
             const lx = try zhdl.lexer.lex(a, sv_parser.grammar, text.text);
             var eo: zhdl.engine.Options = .{};
             if (prescan) {

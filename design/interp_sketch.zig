@@ -1,21 +1,21 @@
-//! interp_sketch.zig — 解释器骨架（只为证明 grammar_ir 的形状够用，不是真引擎）
+//! interp_sketch.zig — interpreter skeleton (only to show that the shape of grammar_ir is enough; this is not a real engine)
 //!
-//! 只实现了：token / rule / seq / choice / star / plus / opt / and / not，
-//! 外加"事件日志 + 回溯时截断"。没有：cut、expect、hook、field、node、Pratt、memo、错误恢复。
+//! Implemented so far: token / rule / seq / choice / star / plus / opt / and / not,
+//! plus "an event log that is truncated on backtrack". Left out: cut, expect, hook, field, node, Pratt, memo, and error recovery.
 
 const std = @import("std");
 const ir = @import("grammar_ir.zig");
 
 pub const Event = union(enum) {
-    token: u32, // token 下标
-    // start_node / finish_node 暂略
+    token: u32, // token index
+    // start_node / finish_node omitted for now
 };
 
 pub const Interp = struct {
     g: *const ir.Grammar,
     toks: []const ir.TokenKind,
     pos: u32 = 0,
-    /// 最远失败位置（farthest failure），用于报错。
+    /// Farthest failure position, used when reporting errors.
     far: u32 = 0,
     events: [256]Event = undefined,
     n_events: u32 = 0,
@@ -50,7 +50,7 @@ pub const Interp = struct {
                 for (self.g.list(rg)) |sub| {
                     if (!self.run(sub)) {
                         self.pos = save[0];
-                        self.n_events = save[1]; // 回溯 = 截断事件日志
+                        self.n_events = save[1]; // backtrack = truncate the event log
                         return false;
                     }
                 }
@@ -103,7 +103,7 @@ test "S <- 'a' ('b' / 'c')*  'd'" {
     const B: ir.TokenKind = @fromBackingInt(@intCast(2));
     const C: ir.TokenKind = @fromBackingInt(@intCast(3));
     const D: ir.TokenKind = @fromBackingInt(@intCast(4));
-    // 表达式下标：0:'a' 1:'b' 2:'c' 3:'d' 4:choice(1,2) 5:star(4) 6:seq(0,5,3)
+    // Expression indices: 0:'a' 1:'b' 2:'c' 3:'d' 4:choice(1,2) 5:star(4) 6:seq(0,5,3)
     const exprs = [_]ir.Expr{
         .{ .token = A },
         .{ .token = B },
@@ -114,8 +114,8 @@ test "S <- 'a' ('b' / 'c')*  'd'" {
         .{ .seq = .{ .start = 2, .len = 3 } },
     };
     const lists = [_]ir.ExprId{
-        @fromBackingInt(@intCast(1)), @fromBackingInt(@intCast(2)), // choice 的两支
-        @fromBackingInt(@intCast(0)), @fromBackingInt(@intCast(5)), @fromBackingInt(@intCast(3)), // seq 的三项
+        @fromBackingInt(@intCast(1)), @fromBackingInt(@intCast(2)), // the two alternatives of the choice
+        @fromBackingInt(@intCast(0)), @fromBackingInt(@intCast(5)), @fromBackingInt(@intCast(3)), // the three items of the seq
     };
     const rules = [_]ir.Rule{.{
         .name = .none,
@@ -150,5 +150,5 @@ test "S <- 'a' ('b' / 'c')*  'd'" {
     const bad_in = [_]ir.TokenKind{ A, B, A };
     var p2 = Interp{ .g = &g, .toks = &bad_in };
     try std.testing.expect(!p2.run(g.rule(g.start).body));
-    try std.testing.expectEqual(@as(u32, 2), p2.far); // 最远失败位置：第 3 个 token
+    try std.testing.expectEqual(@as(u32, 2), p2.far); // farthest failure: the 3rd token
 }

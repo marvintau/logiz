@@ -1,12 +1,12 @@
-//! lexgen.zig — 把文法词法段的正则编译成 DFA。
+//! lexgen.zig — Compile the regexes in the grammar's lexer section into a DFA.
 //!
-//! 流程（教科书做法）：
-//!   正则 AST ──Thompson 构造──▶ NFA ──子集构造──▶ DFA（每个状态 256 路转移表）
-//! 多条词法规则合并成一个 NFA，每条规则的终态带"优先级"（声明顺序）；
-//! 运行时做最长匹配，同样长时优先级小（先声明）的赢。
+//! Pipeline (the textbook approach):
+//!   regex AST ──Thompson construction──▶ NFA ──subset construction──▶ DFA (a 256-way transition table per state)
+//! Several lexer rules are merged into one NFA; each rule's accepting state carries a "priority" (declaration order).
+//! At runtime the longest match wins, and on a tie the smaller priority (the one declared first) wins.
 //!
-//! 词法正则只允许正则子集：字面量、字符类、`.`、序列、`|`、`* + ?`、fragment 引用。
-//! 没有前瞻/回溯，所以一定能变成 DFA。
+//! Lexer regexes allow only a regular subset: literals, character classes, `.`, sequences, `|`, `* + ?`, and fragment references.
+//! There is no lookahead and no backtracking, so they can always become a DFA.
 
 const std = @import("std");
 const ir = @import("ir.zig");
@@ -22,7 +22,7 @@ pub const Re = union(enum) {
     star: *const Re,
     plus: *const Re,
     opt: *const Re,
-    /// fragment 引用（按名字，构建时展开）
+    /// Fragment reference (by name; expanded at build time)
     ref: []const u8,
 };
 
@@ -38,30 +38,30 @@ const Edge = struct { set: CharSet, to: u32 };
 const NState = struct {
     eps: std.ArrayList(u32) = .empty,
     edges: std.ArrayList(Edge) = .empty,
-    /// 接受的规则优先级（下标），null = 非终态
+    /// Priority (index) of the accepted rule; null = not an accepting state
     accept: ?u32 = null,
 };
 const Frag = struct { start: u32, end: u32 };
 
-const Nfa = struct {
+const NFA = struct {
     a: std.mem.Allocator,
     states: std.ArrayList(NState) = .empty,
     fragments: *const std.StringHashMapUnmanaged(Re),
-    /// 出错时记录是哪个名字
+    /// On error, which name it was
     bad_name: []const u8 = "",
 
-    fn new(n: *Nfa) !u32 {
+    fn new(n: *NFA) !u32 {
         try n.states.append(n.a, .{});
         return @intCast(n.states.items.len - 1);
     }
-    fn eps(n: *Nfa, from: u32, to: u32) !void {
+    fn eps(n: *NFA, from: u32, to: u32) !void {
         try n.states.items[from].eps.append(n.a, to);
     }
-    fn edge(n: *Nfa, from: u32, set: CharSet, to: u32) !void {
+    fn edge(n: *NFA, from: u32, set: CharSet, to: u32) !void {
         try n.states.items[from].edges.append(n.a, .{ .set = set, .to = to });
     }
 
-    fn build(n: *Nfa, re: Re, depth: u32) BuildError!Frag {
+    fn build(n: *NFA, re: Re, depth: u32) BuildError!Frag {
         if (depth > 64) return error.FragmentTooDeep;
         switch (re) {
             .lit => |s| {
@@ -144,8 +144,8 @@ const Nfa = struct {
         }
     }
 
-    /// ε-闭包，结果排好序（作为 DFA 状态的键）。
-    fn closure(n: *Nfa, seed: []const u32, out: *std.ArrayList(u32), seen: []bool) !void {
+    /// ε-closure; the result is sorted (it is the key of a DFA state).
+    fn closure(n: *NFA, seed: []const u32, out: *std.ArrayList(u32), seen: []bool) !void {
         out.clearRetainingCapacity();
         @memset(seen, false);
         var stack: std.ArrayList(u32) = .empty;
@@ -165,16 +165,16 @@ const Nfa = struct {
     }
 };
 
-pub const Dfa = struct { trans: []u32, accept: []ir.TokenKind, n_states: u32 };
+pub const DFA = struct { trans: []u32, accept: []ir.TokenKind, n_states: u32 };
 
-/// rules 的顺序就是优先级。fragments：名字 → 正则。
-pub fn buildDfa(
+/// The order of `rules` is the priority. `fragments`: name → regex.
+pub fn buildDFA(
     a: std.mem.Allocator,
     rules: []const LexRuleSpec,
     fragments: *const std.StringHashMapUnmanaged(Re),
     bad_name: *[]const u8,
-) BuildError!Dfa {
-    var nfa: Nfa = .{ .a = a, .fragments = fragments };
+) BuildError!DFA {
+    var nfa: NFA = .{ .a = a, .fragments = fragments };
     const root = try nfa.new();
     for (rules, 0..) |r, prio| {
         const f = nfa.build(r.re, 0) catch |e| {
@@ -196,7 +196,7 @@ pub fn buildDfa(
     var tmp: std.ArrayList(u32) = .empty;
     var move: std.ArrayList(u32) = .empty;
 
-    // 状态 0 = 起始状态
+    // State 0 = the start state
     try nfa.closure(&.{root}, &tmp, seen);
     {
         const owned = try a.dupe(u32, tmp.items);
@@ -207,7 +207,7 @@ pub fn buildDfa(
     var i: usize = 0;
     while (i < sets.items.len) : (i += 1) {
         const cur = sets.items[i];
-        // 接受：优先级最小的那个规则
+        // Accept: the rule with the smallest priority
         var best: ?u32 = null;
         for (cur) |s| if (nfa.states.items[s].accept) |p| {
             if (best == null or p < best.?) best = p;
@@ -234,12 +234,12 @@ pub fn buildDfa(
             trans.items[row_base + b] = target;
         }
     }
-    // 起始状态不能是接受态（否则会匹配空串，词法器死循环）
+    // The start state must not be accepting (otherwise the empty string matches and the lexer loops forever)
     if (accept.items[0] != ir.LexTables.no_accept) return error.EmptyToken;
     return .{ .trans = trans.items, .accept = accept.items, .n_states = @intCast(sets.items.len) };
 }
 
-test "dfa longest match and priority" {
+test "DFA longest match and priority" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -253,8 +253,8 @@ test "dfa longest match and priority" {
     };
     const frags: std.StringHashMapUnmanaged(Re) = .empty;
     var bad: []const u8 = "";
-    const dfa = try buildDfa(a, &rules, &frags, &bad);
-    // 走 "<=" ：第一步接受 LT，第二步接受 LE
+    const dfa = try buildDFA(a, &rules, &frags, &bad);
+    // Walking "<=": the first step accepts LT, the second accepts LE
     const s1 = dfa.trans['<'];
     try std.testing.expectEqual(@as(ir.TokenKind, 2), dfa.accept[s1]);
     const s2 = dfa.trans[s1 * 256 + '='];

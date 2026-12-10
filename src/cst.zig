@@ -1,11 +1,11 @@
-//! cst.zig — 无损 CST：由解析事件构建、打印（dump）、逐字节还原（round-trip）。
+//! cst.zig — Lossless CST: built from parse events, printed (dump), and reconstructed byte for byte (round-trip).
 //!
-//! 解析器不直接建树，而是往一个扁平"事件日志"里追加：
+//! The parser does not build the tree directly. It appends to a flat "event log":
 //!     open(kind) … token(i) … close
-//! 回溯 = 把日志截断到保存点，所以回溯几乎零成本（rust-analyzer 同款思路）。
-//! 解析成功后，build() 一次性把日志变成扁平数组形式的树。
+//! Backtracking means truncating the log back to a saved point, so it is nearly free (the same idea as rust-analyzer).
+//! After a successful parse, build() turns the log into a flat-array tree in one pass.
 //!
-//! 树里不存文本，只存 token 下标；文本永远从源码切片取。
+//! The tree stores no text, only token indices; text is always taken from slices of the source.
 
 const std = @import("std");
 const ir = @import("ir.zig");
@@ -13,16 +13,16 @@ const lexer = @import("lexer.zig");
 
 pub const Event = struct {
     tag: enum(u8) { open, close, token },
-    /// open：该节点是否带 @elide
+    /// open: whether this node carries @elide
     elide: bool = false,
     field: ir.FieldId = ir.field_none,
-    /// open：NodeKind；token：token 下标；close：未用
+    /// open: NodeKind; token: token index; close: unused
     value: u32 = 0,
 };
 
 pub const Child = struct {
     is_token: bool,
-    /// is_token ? tokens 下标 : nodes 下标
+    /// is_token ? index into tokens : index into nodes
     index: u32,
     field: ir.FieldId,
 };
@@ -31,7 +31,7 @@ pub const Node = struct {
     kind: ir.NodeKind,
     first_child: u32,
     child_count: u32,
-    /// 覆盖的 token 闭区间
+    /// Closed interval of tokens covered
     first_token: u32,
     last_token: u32,
 };
@@ -56,25 +56,25 @@ pub const Cst = struct {
         const tk = c.tokens[t];
         return c.src[tk.start..tk.end];
     }
-    /// 按字段名取第一个子节点/token。
+    /// First child node or token with the given field name.
     pub fn childByField(c: *const Cst, n: u32, name: []const u8) ?Child {
         const f = c.g.fieldId(name) orelse return null;
         for (c.kids(n)) |ch| if (ch.field == f) return ch;
         return null;
     }
-    /// 第一个指定种类的子节点。
+    /// First child node of the given kind.
     pub fn childByKind(c: *const Cst, n: u32, kind: []const u8) ?u32 {
         for (c.kids(n)) |ch| if (!ch.is_token and std.mem.eql(u8, c.kindName(ch.index), kind)) return ch.index;
         return null;
     }
-    /// 深度优先找第一个指定种类的节点。
+    /// Depth-first search for the first node of the given kind.
     pub fn findKind(c: *const Cst, n: u32, kind: []const u8) ?u32 {
         if (std.mem.eql(u8, c.kindName(n), kind)) return n;
         for (c.kids(n)) |ch| if (!ch.is_token) if (c.findKind(ch.index, kind)) |x| return x;
         return null;
     }
 
-    /// 按 CST 遍历顺序输出 (trivia + token 文本)。对根节点调用 == 原文。
+    /// Write (trivia + token text) in CST traversal order. On the root this equals the original source.
     pub fn writeText(c: *const Cst, n: u32, w: *std.Io.Writer) std.Io.Writer.Error!void {
         for (c.kids(n)) |ch| {
             if (ch.is_token) {
@@ -85,7 +85,7 @@ pub const Cst = struct {
         }
     }
 
-    /// 无损检查：从 CST 还原出的字节流与源码逐字节相同。
+    /// Lossless check: the byte stream reconstructed from the CST matches the source byte for byte.
     pub fn roundTrip(c: *const Cst, a: std.mem.Allocator) !bool {
         var out: std.Io.Writer.Allocating = .init(a);
         defer out.deinit();
@@ -93,7 +93,7 @@ pub const Cst = struct {
         return std.mem.eql(u8, out.written(), c.src);
     }
 
-    /// 缩进树形打印。
+    /// Indented tree dump.
     pub fn dump(c: *const Cst, w: *std.Io.Writer) std.Io.Writer.Error!void {
         try c.dumpNode(w, c.root, 0, ir.field_none);
     }
@@ -107,7 +107,7 @@ pub const Cst = struct {
         for (c.kids(n)) |ch| {
             if (ch.is_token) {
                 const t = c.tokens[ch.index];
-                if (t.kind == ir.tok_eof) continue; // EOF 只为携带文件末尾 trivia，不打印
+                if (t.kind == ir.tok_eof) continue; // EOF exists only to carry end-of-file trivia; do not print it
                 try indent(w, depth + 1);
                 if (ch.field != ir.field_none) try w.print("{s}: ", .{c.g.field_names[ch.field]});
                 const name = c.g.token_names[t.kind];
@@ -117,7 +117,7 @@ pub const Cst = struct {
     }
 };
 
-/// 事件日志 → 扁平树。空节点（没有任何子项）会被丢掉；@elide 节点只有一个子节点时被它替换。
+/// Event log → flat tree. Empty nodes (no children) are dropped; an @elide node with a single child is replaced by that child.
 pub fn build(a: std.mem.Allocator, g: *const ir.Grammar, src: []const u8, lx: lexer.LexResult, events: []const Event) !?Cst {
     const Frame = struct {
         kind: ir.NodeKind,
@@ -128,7 +128,7 @@ pub fn build(a: std.mem.Allocator, g: *const ir.Grammar, src: []const u8, lx: le
     var nodes: std.ArrayList(Node) = .empty;
     var children: std.ArrayList(Child) = .empty;
     var stack: std.ArrayList(Frame) = .empty;
-    try stack.append(a, .{ .kind = 0, .elide = false, .field = 0 }); // 伪根
+    try stack.append(a, .{ .kind = 0, .elide = false, .field = 0 }); // synthetic root
 
     for (events) |ev| switch (ev.tag) {
         .open => try stack.append(a, .{ .kind = @intCast(ev.value), .elide = ev.elide, .field = ev.field }),
@@ -164,7 +164,7 @@ pub fn build(a: std.mem.Allocator, g: *const ir.Grammar, src: []const u8, lx: le
         },
     };
     const top = stack.items[0].kids.items;
-    if (top.len != 1 or top[0].is_token) return null; // 起始规则必须产生唯一的根节点
+    if (top.len != 1 or top[0].is_token) return null; // the start rule must produce exactly one root node
     return .{
         .g = g,
         .src = src,
